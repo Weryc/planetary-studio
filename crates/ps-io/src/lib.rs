@@ -39,28 +39,26 @@ fn from_dynamic(img: DynamicImage) -> Image {
     let color = img.color();
     let bit_depth = (color.bits_per_pixel() / color.channel_count() as u16) as u8;
     let (w, h) = (img.width() as usize, img.height() as usize);
-    // I casi comuni direttamente dai campioni e in parallelo, con la conversione del crate
-    // `image` ((v / MAX).clamp(0, 1)): stesso risultato di `into_rgb32f` / `to_luma32f`, che
-    // convertono e poi vanno separati in piani su un solo thread.
+    let planes = match direct_planes(&img) {
+        Some(planes) => planes,
+        None if color.has_color() => planes_of(img.into_rgb32f().as_raw(), 3, |v| v),
+        None => vec![img.to_luma32f().into_raw()],
+    };
+    Image::new(w, h, planes, bit_depth)
+}
+
+/// I casi interi comuni (RGB e grigio a 8 e 16 bit) direttamente dai campioni e in parallelo,
+/// con la conversione del crate `image` ((v / MAX).clamp(0, 1)): stesso risultato di
+/// `into_rgb32f` / `to_luma32f`, che convertono e poi vanno separati in piani su un solo thread.
+fn direct_planes(img: &DynamicImage) -> Option<Vec<Vec<f32>>> {
     let unit16 = |v: u16| (v as f32 / u16::MAX as f32).clamp(0.0, 1.0);
     let unit8 = |v: u8| (v as f32 / u8::MAX as f32).clamp(0.0, 1.0);
-    let planes = match &img {
+    match img {
         DynamicImage::ImageRgb16(b) => Some(planes_of(b.as_raw(), 3, unit16)),
         DynamicImage::ImageRgb8(b) => Some(planes_of(b.as_raw(), 3, unit8)),
         DynamicImage::ImageLuma16(b) => Some(planes_of(b.as_raw(), 1, unit16)),
         DynamicImage::ImageLuma8(b) => Some(planes_of(b.as_raw(), 1, unit8)),
-        DynamicImage::ImageRgb32F(b) => Some(planes_of(b.as_raw(), 3, |v| v)),
         _ => None,
-    };
-    if let Some(planes) = planes {
-        return Image::new(w, h, planes, bit_depth);
-    }
-    if color.has_color() {
-        let rgb = img.into_rgb32f();
-        Image::new(w, h, planes_of(rgb.as_raw(), 3, |v| v), bit_depth)
-    } else {
-        let luma = img.to_luma32f();
-        Image::new(w, h, vec![luma.into_raw()], bit_depth)
     }
 }
 
@@ -107,7 +105,7 @@ fn extension(path: &Path) -> String {
 
 
 #[cfg(test)]
-mod tests {
+mod tests_conversione {
     use super::*;
 
     /// La conversione di prima, sempre attraverso il crate `image`.
@@ -141,6 +139,7 @@ mod tests {
             DynamicImage::ImageLuma16(ImageBuffer::from_raw(w, h, s16[..n].to_vec()).unwrap()),
             DynamicImage::ImageLuma8(ImageBuffer::from_raw(w, h, s8[..n].to_vec()).unwrap()),
             DynamicImage::ImageRgba16(ImageBuffer::from_raw(w, h, s16.iter().chain(&s16[..n]).copied().collect()).unwrap()),
+            DynamicImage::ImageRgb32F(ImageBuffer::from_raw(w, h, s16.iter().map(|&v| v as f32 / 65535.0).collect()).unwrap()),
         ];
         for img in cases {
             let (new, old) = (from_dynamic(img.clone()), old_from_dynamic(img));
