@@ -243,6 +243,8 @@ pub struct Decomposition {
     pub width: usize,
     /// Where large-scale edges are (0‥1), computed the first time edge protection asks.
     edges: OnceLock<Vec<f32>>,
+    /// I livelli misurati sul piano stesso ([`Self::measure_edge_levels`]), una volta calcolati.
+    own_levels: OnceLock<(f32, f32)>,
     /// What [`Self::edges`] measures its edges and brightness against (strongest gradient, bright
     /// level): given for a zoomed region (the whole image's), else measured on the plane.
     pub edge_levels: Option<(f32, f32)>,
@@ -253,7 +255,18 @@ impl Decomposition {
     fn coarse_and_gradient(&self) -> (Vec<f32>, Vec<f32>) {
         let (w, n) = (self.width, self.residual.len());
         let h = n / w.max(1);
-        let coarse: Vec<f32> = (0..n).into_par_iter().map(|i| self.residual[i] + self.layers.iter().skip(2).map(|l| l[i]).sum::<f32>()).collect();
+        // A blocchi contigui (un piano alla volta) invece di un pixel alla volta da ogni piano;
+        // stesso ordine delle somme di `residual + Σ l` (la somma di `Sum` parte da −0).
+        const CHUNK: usize = 16 * 1024;
+        let mut coarse = vec![-0.0f32; n];
+        coarse.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
+            let start = ci * CHUNK;
+            let range = start..start + chunk.len();
+            for layer in self.layers.iter().skip(2) {
+                chunk.iter_mut().zip(&layer[range.clone()]).for_each(|(c, &v)| *c += v);
+            }
+            chunk.iter_mut().zip(&self.residual[range]).for_each(|(c, &r)| *c = r + *c);
+        });
         let mut grad = vec![0.0f32; n];
         if w >= 3 && h >= 3 {
             grad.par_chunks_mut(w).enumerate().skip(1).take(h - 2).for_each(|(y, row)| {
@@ -267,9 +280,20 @@ impl Decomposition {
     }
 
     /// The strongest gradient and the bright level of this plane (see [`Self::edge_levels`]).
+    /// Misurati una volta sola: se i bordi servono (quasi sempre, subito dopo) li misura
+    /// [`Self::edges`] dallo stesso gradiente, che così non si ricalcola.
     pub fn measure_edge_levels(&self) -> (f32, f32) {
+        if let Some(levels) = self.own_levels.get() {
+            return *levels;
+        }
+        if self.edge_levels.is_none() {
+            self.edges();
+            if let Some(levels) = self.own_levels.get() {
+                return *levels;
+            }
+        }
         let (coarse, grad) = self.coarse_and_gradient();
-        levels_of(&coarse, &grad)
+        *self.own_levels.get_or_init(|| levels_of(&coarse, &grad))
     }
 
     /// Strength of the large-scale edges at each pixel (0‥1): the gradient of the image without
@@ -284,7 +308,7 @@ impl Decomposition {
                 return vec![0.0; n];
             }
             let (coarse, grad) = self.coarse_and_gradient();
-            let (top, bright) = self.edge_levels.unwrap_or_else(|| levels_of(&coarse, &grad));
+            let (top, bright) = self.edge_levels.unwrap_or_else(|| *self.own_levels.get_or_init(|| levels_of(&coarse, &grad)));
             let strength: Vec<f32> = grad
                 .par_iter()
                 .map(|g| {
@@ -308,13 +332,12 @@ fn levels_of(coarse: &[f32], grad: &[f32]) -> (f32, f32) {
         return (1e-9, 1e-9);
     }
     let stride = n.div_ceil(1 << 18).max(1);
-    let mut sample: Vec<f32> = grad.iter().step_by(stride).copied().collect();
-    let k = (sample.len() * 995 / 1000).min(sample.len() - 1);
-    let top = sample.select_nth_unstable_by(k, f32::total_cmp).1.max(1e-9);
-    let mut sample: Vec<f32> = coarse.iter().step_by(stride).copied().collect();
-    let k = (sample.len() * 99 / 100).min(sample.len() - 1);
-    let bright = sample.select_nth_unstable_by(k, f32::total_cmp).1.max(1e-9);
-    (top, bright)
+    let len = n.div_ceil(stride);
+    let (top, bright) = rayon::join(
+        || crate::stats::kth_strided(grad, stride, (len * 995 / 1000).min(len - 1)),
+        || crate::stats::kth_strided(coarse, stride, (len * 99 / 100).min(len - 1)),
+    );
+    (top.max(1e-9), bright.max(1e-9))
 }
 
 /// Frequency response of each detail plane at (`fx`, `fy`) cycles/px: the grain (free scales)
@@ -557,7 +580,7 @@ pub fn decompose(plane: &[f32], w: usize, h: usize, params: &WaveletParams, canc
         white.remove(0);
         (layers.remove(0), noise.remove(0))
     });
-    Some(Decomposition { layers, grain, residual, noise, white_noise: white, width: w, edges: OnceLock::new(), edge_levels: None })
+    Some(Decomposition { layers, grain, residual, noise, white_noise: white, width: w, edges: OnceLock::new(), own_levels: OnceLock::new(), edge_levels: None })
 }
 
 /// Correlated-noise growth when the sky can't be measured: the first plane above the reference
@@ -864,5 +887,32 @@ mod tests {
             assert!(got.is_none());
         }
         assert_eq!(measured, 2, "il cielo dei dischi di prova dev'essere misurabile");
+    }
+
+    /// Il piano grossolano a blocchi è quello di prima, e i bordi non cambiano se i livelli
+    /// sono misurati prima (e riusati) o no.
+    #[test]
+    fn coarse_and_edges_unchanged() {
+        let side = 700;
+        let plane = disc(side);
+        let params = WaveletParams { edge_protection: 0.5, ..Default::default() };
+        let d = decompose(&plane, side, side, &params, &|| false).unwrap();
+        let (coarse, _) = d.coarse_and_gradient();
+        let old: Vec<f32> = (0..plane.len()).map(|i| d.residual[i] + d.layers.iter().skip(2).map(|l| l[i]).sum::<f32>()).collect();
+        assert_eq!(coarse.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), old.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+        let fresh = decompose(&plane, side, side, &params, &|| false).unwrap();
+        let edges_first = fresh.edges().to_vec();
+        let mut measured = decompose(&plane, side, side, &params, &|| false).unwrap();
+        let levels = measured.measure_edge_levels();
+        let (c, g) = measured.coarse_and_gradient();
+        assert_eq!(levels, levels_of(&c, &g));
+        measured.edge_levels = Some(levels);
+        assert_eq!(measured.edges(), edges_first.as_slice());
+        // Livelli dati da fuori (regione ingrandita): i bordi li usano.
+        let mut given = decompose(&plane, side, side, &params, &|| false).unwrap();
+        given.edge_levels = Some((levels.0 * 2.0, levels.1));
+        assert_ne!(given.edges(), edges_first.as_slice());
+        assert_eq!(given.measure_edge_levels(), levels);
     }
 }
