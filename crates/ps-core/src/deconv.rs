@@ -262,8 +262,8 @@ fn gpu_richardson_lucy(d: &[f32], blur: &Blur, w: usize, h: usize, p: &DeconvPar
     gpu.richardson_lucy(d, w, h, terms, p, damp, guards, cancel, progress).ok()
 }
 
-/// Whether `gpu` runs a few Richardson–Lucy iterations (default PSF) on `plane` quicker than
-/// the CPU (see [`crate::gpu::Gpu::speed`]).
+/// Se `gpu` fa qualche iterazione di Richardson–Lucy (PSF predefinita) su `plane` più in fretta
+/// della CPU (vedi [`crate::gpu::Gpu::speed`]).
 pub(crate) fn gpu_quicker(gpu: &crate::gpu::Gpu, plane: &[f32], w: usize, h: usize) -> bool {
     let p = DeconvParams { iterations: 5, ..Default::default() };
     let blur = Blur::separable(&p.kernel(1.0), w, h);
@@ -667,8 +667,8 @@ mod tests {
         assert!(stopped > 0, "nessun arresto a metà: rivedere i bersagli della prova");
     }
 
-    /// Richardson–Lucy gives the same plane on the GPU and on the CPU (up to rounding), so
-    /// picking the quicker one ([`gpu_quicker`]) doesn't change the result.
+    /// Richardson–Lucy dà lo stesso piano sulla GPU e sulla CPU (a meno di arrotondamenti):
+    /// scegliere il più rapido ([`gpu_quicker`]) non cambia il risultato.
     #[test]
     fn gpu_richardson_lucy_matches_cpu() {
         let Some(gpu) = crate::gpu::probe() else { return };

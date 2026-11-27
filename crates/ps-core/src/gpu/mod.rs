@@ -4,10 +4,10 @@
 //! local minimum/maximum. Always optional: without a usable GPU, for small images, or if
 //! anything fails, the CPU path runs instead and gives the same result.
 //!
-//! The device is created once, lazily, apart from the one drawing the interface. Right after,
-//! each kind of work is timed once on the GPU and on the CPU ([`Speed`]): on a fast processor
-//! (Apple M-series with many cores) the CPU often wins, and the GPU is then left out for that
-//! kind of work.
+//! The device is created once, lazily, apart from the one drawing the interface. Subito dopo
+//! ogni tipo di lavoro è cronometrato una volta sulla GPU e sulla CPU ([`Speed`]): su un
+//! processore veloce (Apple M con molti core) la CPU spesso vince, e per quel lavoro la GPU
+//! resta inutilizzata.
 
 mod ops;
 
@@ -39,8 +39,8 @@ pub fn get() -> Option<&'static Gpu> {
     probe()
 }
 
-/// Look for the GPU (once), whether or not it is allowed, and time it against the CPU
-/// ([`Gpu::speed`]): call it from a background thread, it takes a moment.
+/// Cerca la GPU (una volta), permessa o no, e la cronometra contro la CPU ([`Gpu::speed`]):
+/// da chiamare su un thread in background, richiede un momento.
 pub fn probe() -> Option<&'static Gpu> {
     let gpu = GPU.get_or_init(|| if std::env::var_os("PS_NO_GPU").is_some() { None } else { Gpu::new() }).as_ref();
     if let Some(g) = gpu {
@@ -75,31 +75,31 @@ pub fn for_plane(w: usize, h: usize, work: Work) -> Option<&'static Gpu> {
     })
 }
 
-/// The GPU for Richardson–Lucy, if allowed, available and quicker than the CPU at it.
+/// La GPU per Richardson–Lucy, se permessa, disponibile e lì più veloce della CPU.
 pub fn for_deconvolution() -> Option<&'static Gpu> {
     get().filter(|g| g.speed().deconv)
 }
 
-/// Which kinds of work the GPU does faster than the CPU on this computer, timed once on
-/// synthetic planes (see [`Gpu::speed`]).
+/// Quali tipi di lavoro la GPU fa più in fretta della CPU su questo computer, cronometrati una
+/// volta su piani sintetici (vedi [`Gpu::speed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Speed {
-    /// Blurs, starlet scales ([`Work::Light`]).
+    /// Sfocature, scale starlet ([`Work::Light`]).
     pub light: bool,
-    /// The bilateral filter ([`Work::Heavy`]).
+    /// Il filtro bilaterale ([`Work::Heavy`]).
     pub heavy: bool,
     /// Richardson–Lucy.
     pub deconv: bool,
 }
 
 impl Speed {
-    /// Whether the GPU is used for anything at all.
+    /// Se la GPU serve almeno a qualcosa.
     pub fn any(self) -> bool {
         self.light || self.heavy || self.deconv
     }
 }
 
-/// The quicker of a few runs of `f` (after one to warm up).
+/// La più rapida di alcune esecuzioni di `f` (dopo una di riscaldamento).
 fn best_of(f: &mut dyn FnMut()) -> Duration {
     f();
     (0..3)
@@ -112,7 +112,7 @@ fn best_of(f: &mut dyn FnMut()) -> Duration {
         .unwrap_or_default()
 }
 
-/// What [`Gpu::starlet`] computes with its details, on the CPU (as [`crate::wavelet::decompose`]).
+/// Quello che calcola [`Gpu::starlet`] con i dettagli, sulla CPU (come [`crate::wavelet::decompose`]).
 fn starlet_cpu(plane: &[f32], w: usize, h: usize, taps: &[f32], steps: &[usize]) -> (Vec<Vec<f32>>, Vec<f32>) {
     let (mut current, mut next, mut tmp) = (plane.to_vec(), vec![0.0f32; plane.len()], vec![0.0f32; plane.len()]);
     let mut layers = Vec::with_capacity(steps.len());
@@ -124,7 +124,7 @@ fn starlet_cpu(plane: &[f32], w: usize, h: usize, taps: &[f32], steps: &[usize])
     (layers, current)
 }
 
-/// A smooth synthetic plane with a little noise, for timing.
+/// Un piano sintetico liscio con un po' di rumore, per cronometrare.
 fn calibration_plane(side: usize) -> Vec<f32> {
     let mut s = 0x9e37_79b9u32;
     (0..side * side)
@@ -249,9 +249,10 @@ impl Gpu {
         Some(Self { device, queue, name, shared_memory, max_buffer, layout, kernels, ops, speed: OnceLock::new() })
     }
 
-    /// What the GPU does faster than the CPU here, timed the first time it is asked (on a
-    /// 1024² plane for the light work and Richardson–Lucy, 512² for the bilateral filter: well
-    /// under a second). A GPU that fails a test isn't used for that work.
+    /// Quello che la GPU fa più in fretta della CPU qui, cronometrato la prima volta che lo si
+    /// chiede (piano 1024² per il lavoro leggero e Richardson–Lucy, 512² per il bilaterale:
+    /// ~0,2 s compresa l'apertura su Apple M6). Una GPU che fallisce una prova non è usata per
+    /// quel lavoro.
     pub fn speed(&self) -> Speed {
         *self.speed.get_or_init(|| {
             let start = Instant::now();
@@ -502,7 +503,7 @@ mod tests {
         a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
     }
 
-    /// Whichever path [`Gpu::speed`] picks, the result is the same up to rounding.
+    /// Qualunque percorso scelga [`Gpu::speed`], il risultato è lo stesso a meno di arrotondamenti.
     #[test]
     fn gpu_matches_cpu() {
         let Some(gpu) = probe() else { return };
