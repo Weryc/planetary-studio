@@ -78,8 +78,17 @@ pub fn radial_power(plane: &[f32], w: usize, h: usize, cx: f32, cy: f32) -> Opti
     }
     let x0 = ((cx - side as f32 / 2.0).round().max(0.0) as usize).min(w - side);
     let y0 = ((cy - side as f32 / 2.0).round().max(0.0) as usize).min(h - side);
-    let mut crop: Vec<f32> = (0..side).flat_map(|y| plane[(y0 + y) * w + x0..(y0 + y) * w + x0 + side].iter().copied()).collect();
-    let mean = crop.iter().map(|&v| v as f64).sum::<f64>() as f32 / crop.len() as f32;
+    // Ritaglio e media in parallelo (la media somma in f64 riga per riga: stesso valore in f32).
+    let mut crop = vec![0.0f32; side * side];
+    let row_sums: Vec<f64> = crop
+        .par_chunks_mut(side)
+        .enumerate()
+        .map(|(y, row)| {
+            row.copy_from_slice(&plane[(y0 + y) * w + x0..(y0 + y) * w + x0 + side]);
+            row.iter().map(|&v| v as f64).sum::<f64>()
+        })
+        .collect();
+    let mean = row_sums.iter().sum::<f64>() as f32 / crop.len() as f32;
     let hann: Vec<f32> = (0..side).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / side as f32).cos()).collect();
     crop.par_chunks_mut(side).enumerate().for_each(|(y, row)| {
         for (x, v) in row.iter_mut().enumerate() {
@@ -191,6 +200,11 @@ fn cutoff(s: &Spectral) -> f32 {
     0.5
 }
 
+/// [`fit`] keeping only believable fits (as [`analyze`] does), on an already measured spectrum.
+pub fn fit_believable(bins: &[(f32, f32)]) -> Option<Spectral> {
+    fit(bins).filter(|s| s.misfit < MAX_MISFIT)
+}
+
 /// [`radial_power`] + [`fit`], keeping only believable fits.
 pub fn analyze(plane: &[f32], w: usize, h: usize, cx: f32, cy: f32) -> Option<Spectral> {
     measure(plane, w, h, cx, cy).0
@@ -199,5 +213,42 @@ pub fn analyze(plane: &[f32], w: usize, h: usize, cx: f32, cy: f32) -> Option<Sp
 /// The believable fit, if any, and the measured spectrum (empty when too small to measure).
 pub fn measure(plane: &[f32], w: usize, h: usize, cx: f32, cy: f32) -> (Option<Spectral>, Vec<(f32, f32)>) {
     let Some(bins) = radial_power(plane, w, h, cx, cy) else { return (None, Vec::new()) };
-    (fit(&bins).filter(|s| s.misfit < MAX_MISFIT), bins)
+    (fit_believable(&bins), bins)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Il ritaglio e la media seriali di prima.
+    fn old_crop_mean(plane: &[f32], w: usize, side: usize, x0: usize, y0: usize) -> (Vec<f32>, f32) {
+        let crop: Vec<f32> = (0..side).flat_map(|y| plane[(y0 + y) * w + x0..(y0 + y) * w + x0 + side].iter().copied()).collect();
+        let mean = crop.iter().map(|&v| v as f64).sum::<f64>() as f32 / crop.len() as f32;
+        (crop, mean)
+    }
+
+    /// Ritaglio identico e media uguale in f32 a quella sommata in serie; lo spettro è stabile.
+    #[test]
+    fn parallel_crop_and_mean_unchanged() {
+        let (w, h) = (1700, 1600);
+        let plane: Vec<f32> = (0..w * h).map(|i| 0.3 + 0.2 * ((i % w) as f32 * 0.07).sin() * ((i / w) as f32 * 0.05).cos() + ((i * 2654435761usize) % 997) as f32 * 1e-5).collect();
+        let side = 1536;
+        let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+        let (old_crop, old_mean) = old_crop_mean(&plane, w, side, x0, y0);
+        let mut crop = vec![0.0f32; side * side];
+        let row_sums: Vec<f64> = crop
+            .par_chunks_mut(side)
+            .enumerate()
+            .map(|(y, row)| {
+                row.copy_from_slice(&plane[(y0 + y) * w + x0..(y0 + y) * w + x0 + side]);
+                row.iter().map(|&v| v as f64).sum::<f64>()
+            })
+            .collect();
+        let mean = row_sums.iter().sum::<f64>() as f32 / crop.len() as f32;
+        assert_eq!(crop, old_crop);
+        assert_eq!(mean.to_bits(), old_mean.to_bits());
+        let a = radial_power(&plane, w, h, w as f32 / 2.0, h as f32 / 2.0).unwrap();
+        let b = radial_power(&plane, w, h, w as f32 / 2.0, h as f32 / 2.0).unwrap();
+        a.iter().zip(&b).for_each(|(p, q)| assert!((p.1 - q.1).abs() <= 1e-6 * p.1.abs()));
+    }
 }

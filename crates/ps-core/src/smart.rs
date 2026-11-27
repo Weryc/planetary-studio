@@ -340,7 +340,7 @@ fn cutoff_of(p: &SmartParams, plane: &[f32], w: usize, h: usize) -> f32 {
     crate::spectrum::analyze(plane, w, h, w as f32 / 2.0, h as f32 / 2.0).map_or(0.2, |s| s.cutoff)
 }
 
-/// Bands averaged on each side by [`Done::measure`].
+/// Bands averaged on each side by [`Done::from_powers`].
 const DONE_SMOOTHING: usize = 2;
 
 /// How much sharpening already happened, by frequency: √(P_now / P_before), 1 if unknown.
@@ -348,15 +348,15 @@ const DONE_SMOOTHING: usize = 2;
 struct Done(Vec<(f32, f32)>);
 
 impl Done {
-    fn measure(now: &[f32], before: &[f32], w: usize, h: usize) -> Done {
-        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-        match (crate::spectrum::radial_power(now, w, h, cx, cy), crate::spectrum::radial_power(before, w, h, cx, cy)) {
+    /// Dagli spettri radiali ([`crate::spectrum::radial_power`]) di adesso e di prima.
+    fn from_powers(now: Option<Vec<(f32, f32)>>, before: Option<&[(f32, f32)]>) -> Done {
+        match (now, before) {
             (Some(a), Some(b)) => {
                 // Only what earlier steps added counts: what they took away on purpose (the noise
                 // reduction, a wavelet's grain cleaning) must not be put back. Counting it, the
                 // sharpening boosted the cleaned bands up to ×3 more: noise reduction then made
                 // the result noisier and dug rings beside the edges.
-                let raw: Vec<(f32, f32)> = a.iter().zip(&b).map(|(&(f, pa), &(_, pb))| (f, (pa / pb.max(1e-30)).sqrt().clamp(1.0, 20.0))).collect();
+                let raw: Vec<(f32, f32)> = a.iter().zip(b).map(|(&(f, pa), &(_, pb))| (f, (pa / pb.max(1e-30)).sqrt().clamp(1.0, 20.0))).collect();
                 // Averaged over neighbouring bands: band by band the ratio is noisy, and a jagged
                 // response rings far across the image.
                 let k = DONE_SMOOTHING;
@@ -548,11 +548,35 @@ pub fn prepare_with(img: &Image, before: Option<&Image>, p: &SmartParams, refere
 }
 
 fn prepare_plane(plane: &[f32], before: Option<&[f32]>, w: usize, h: usize, p: &SmartParams, measured: Option<&PlaneMeasures>) -> PreparedPlane {
-    let cutoff = measured.map_or_else(|| cutoff_of(p, before.unwrap_or(plane), w, h), |m| m.cutoff);
+    // Lo spettro di `before` serve sia al taglio sia a quanto è già stato fatto: calcolato una
+    // volta sola, insieme a quello del piano.
+    let power = |pl: &[f32]| crate::spectrum::radial_power(pl, w, h, w as f32 / 2.0, h as f32 / 2.0);
+    let (now_power, before_power) = match (measured, before) {
+        (None, Some(b)) => {
+            let (now, before) = rayon::join(|| power(plane), || power(b));
+            (Some(now), Some(before))
+        }
+        _ => (None, None),
+    };
+    let cutoff = match measured {
+        Some(m) => m.cutoff,
+        None if p.base_cutoff() > 0.0 => p.base_cutoff().min(0.5),
+        None => {
+            let own;
+            let spectrum = match &before_power {
+                Some(b) => b.as_deref(),
+                None => {
+                    own = power(plane);
+                    own.as_deref()
+                }
+            };
+            spectrum.and_then(crate::spectrum::fit_believable).map_or(0.2, |s| s.cutoff)
+        }
+    };
     let fp = p.peak * cutoff;
     let done = match (measured, before) {
         (Some(m), Some(_)) => m.done.clone(),
-        (None, Some(b)) => Done::measure(plane, b, w, h),
+        (None, Some(_)) => Done::from_powers(now_power.flatten(), before_power.as_ref().and_then(|b| b.as_deref())),
         (_, None) => Done::default(),
     };
     let transform = transform(p.finest() * fp);
