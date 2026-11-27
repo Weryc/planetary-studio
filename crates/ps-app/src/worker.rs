@@ -658,11 +658,15 @@ fn display_factor(w: usize, h: usize, max_side: usize) -> usize {
 pub fn display_image(image: &Image, max_side: usize) -> ColorImage {
     let (w, h) = (image.width(), image.height());
     let factor = display_factor(w, h, max_side);
+    let (r, g, b) = image.rgb_planes();
     if factor == 1 {
-        return ColorImage::from_rgba_unmultiplied([w, h], &image.to_rgba8());
+        // Direttamente dai piani e in parallelo: niente copia RGBA intermedia né conversione
+        // seriale (`from_rgba_unmultiplied` con alfa 255 dà gli stessi colori).
+        let quant = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let pixels = (0..w * h).into_par_iter().map(|i| Color32::from_rgb(quant(r[i]), quant(g[i]), quant(b[i]))).collect();
+        return ColorImage::new([w, h], pixels);
     }
     // Averaged straight from the planes: no full-size RGBA copy first.
-    let (r, g, b) = image.rgb_planes();
     let norm = 1.0 / (factor * factor) as f32;
     let quant = |v: f32| (v * norm * 255.0 + 0.5) as u8;
     reduced(w, h, max_side, |x0, y0, f| {
@@ -826,4 +830,38 @@ fn mask_overlay(plane: &[f32], w: usize, h: usize, max_side: usize) -> ColorImag
         let m = plane[y * w + x].clamp(0.0, 1.0);
         Color32::from_rgba_unmultiplied(255, 70, 50, (m * 120.0) as u8)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_image(side: usize) -> Image {
+        let mut s = 99u32;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            // Anche fuori da 0‥1, come può uscire dalla pipeline.
+            s as f32 / u32::MAX as f32 * 1.2 - 0.1
+        };
+        Image::new(side, side, (0..3).map(|_| (0..side * side).map(|_| next()).collect()).collect(), 16)
+    }
+
+    /// Immagine per la texture e istogramma come prima (conversione e conteggi seriali).
+    /// I tempi si vedono con `cargo test --release -- --nocapture`.
+    #[test]
+    fn display_and_histogram_unchanged() {
+        for side in [300, 1100] {
+            let img = test_image(side);
+            let t = Instant::now();
+            let display = display_image(&img, 16384);
+            let fast = t.elapsed();
+            let t = Instant::now();
+            let old = ColorImage::from_rgba_unmultiplied([side, side], &img.to_rgba8());
+            eprintln!("display_image {side}²: {fast:?} (prima {:?})", t.elapsed());
+            assert_eq!(display.pixels, old.pixels);
+            assert!(Histogram::compute(&img).same_as_serial(&img));
+        }
+    }
 }
