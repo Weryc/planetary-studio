@@ -75,6 +75,13 @@ impl Default for MosaicEditor {
 }
 
 impl MosaicEditor {
+    /// Something runs in the background (for the tests).
+    #[cfg(test)]
+    #[allow(dead_code)] // used by app_tests.rs, kept out of the published sources
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
 
     /// A new mosaic of these frames, aligned automatically.
     pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {

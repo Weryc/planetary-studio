@@ -16,7 +16,7 @@ use crate::annotate::{Corner, LabelOptions, Plan, Tint};
 use crate::datetime::{civil_from_days, date_picker, days_from_civil, time_field};
 use crate::panels::PanelAction;
 use crate::theme::{self, ACCENT, TEXT, TEXT_WEAK};
-use crate::widgets::{ParamSlider, caps, icon_button, note, segmented, toggle};
+use crate::widgets::{ParamSlider, caps, icon_button, note, segmented, toggle_row};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Ui};
 use egui_material_icons::icons::*;
 use ps_core::Image;
@@ -475,10 +475,7 @@ impl IdentifyState {
         });
         egui::Grid::new("annotate-items").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
             for (k, (on, text)) in items.into_iter().enumerate() {
-                ui.horizontal(|ui| {
-                    toggle(ui, on);
-                    ui.label(text);
-                });
+                toggle_row(ui, on, text);
                 if k % 2 == 1 {
                     ui.end_row();
                 }
@@ -502,10 +499,7 @@ impl IdentifyState {
         });
         field(ui, tl("Contatto"), &mut opt.contact, if use_profile && !profile.contact.is_empty() { &profile.contact } else { tl("E-mail, sito o profilo") }, full);
         field(ui, tl("Nota"), &mut opt.note, if use_profile && !profile.note.is_empty() { &profile.note } else { tl("Elaborazione, condizioni…") }, full);
-        ui.horizontal(|ui| {
-            toggle(ui, &mut opt.use_profile);
-            ui.label(tl("Compila i campi vuoti con i miei dati (Impostazioni)"));
-        });
+        toggle_row(ui, &mut opt.use_profile, tl("Compila i campi vuoti con i miei dati (Impostazioni)"));
 
         ui.add_space(theme::space::S);
         let planet = matches!(body, Body::Jupiter | Body::Saturn);
@@ -718,8 +712,7 @@ impl IdentifyState {
                             angle += 180.0;
                             changed = true;
                         }
-                        changed |= toggle(ui, &mut manual.mirrored).changed();
-                        ui.label(tl("Specchiata")).on_hover_text(tl("Immagine ribaltata (diagonale, Newton): est e ovest scambiati"));
+                        changed |= toggle_row(ui, &mut manual.mirrored, tl("Specchiata")).on_hover_text(tl("Immagine ribaltata (diagonale, Newton): est e ovest scambiati")).changed();
                     });
                     if changed {
                         manual.angle = angle.rem_euclid(360.0);
@@ -732,10 +725,7 @@ impl IdentifyState {
                     note(ui, if id.orientation_found { tl("Trovato nell'immagine") } else { tl("Stimato") });
                 }
                 if can_fit && !by_hand {
-                    ui.horizontal(|ui| {
-                        toggle(ui, &mut self.fit_upright);
-                        ui.label(tl("Raddrizza dopo la regolazione")).on_hover_text(tl("Dopo la regolazione sulle lune ruota l'immagine con il nord in alto"));
-                    });
+                    toggle_row(ui, &mut self.fit_upright, tl("Raddrizza dopo la regolazione")).on_hover_text(tl("Dopo la regolazione sulle lune ruota l'immagine con il nord in alto"));
                 }
             }
             // North, and straightening the picture.
