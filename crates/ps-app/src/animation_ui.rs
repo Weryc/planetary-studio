@@ -6,7 +6,7 @@
 
 use crate::instrument::CaptureState;
 use crate::theme::{self, TEXT, TEXT_WEAK};
-use crate::widgets::{ParamSlider, caps, primary_button, toggle};
+use crate::widgets::{ParamSlider, caps, primary_button, toggle_row};
 use eframe::egui::{self, ColorImage, RichText, TextureHandle, Vec2};
 use egui_material_icons::icons::*;
 use ps_core::animation::{self, Interpolation, Options, Plan, Shot};
@@ -150,6 +150,13 @@ impl Default for AnimationEditor {
 }
 
 impl AnimationEditor {
+    /// The preview drawn: its frames and how they were interpolated (for the tests).
+    #[cfg(test)]
+    #[allow(dead_code)] // used by app_tests.rs, kept out of the published sources
+    pub(crate) fn preview_summary(&self) -> Option<(usize, Interpolation)> {
+        self.preview.as_ref().map(|p| (p.frames.len(), p.mode))
+    }
+
 
     /// Open the window on these captures.
     pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, body: Option<Body>) {
@@ -423,15 +430,9 @@ impl AnimationEditor {
             crate::widgets::segmented(ui, &mut self.system, &[(JupiterSystem::II, None, s2.as_str()), (JupiterSystem::I, None, s1.as_str())]);
         }
         if matches!(self.interpolation, Interpolation::Auto | Interpolation::Globe) {
-            ui.horizontal(|ui| {
-                toggle(ui, &mut self.auto_mirror);
-                ui.label(tr!("Verso di rotazione automatico", "Automatic rotation direction")).on_hover_text(tr!("Prova i due versi e tiene quello che fa coincidere meglio le riprese", "Tries both directions and keeps the one that makes the shots agree best"));
-            });
+            toggle_row(ui, &mut self.auto_mirror, tr!("Verso di rotazione automatico", "Automatic rotation direction")).on_hover_text(tr!("Prova i due versi e tiene quello che fa coincidere meglio le riprese", "Tries both directions and keeps the one that makes the shots agree best"));
             ui.add_enabled_ui(!self.auto_mirror, |ui| {
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut self.mirrored);
-                    ui.label(tr!("Immagine specchiata", "Mirrored image"));
-                });
+                toggle_row(ui, &mut self.mirrored, tr!("Immagine specchiata", "Mirrored image"));
             });
         }
 
@@ -449,10 +450,7 @@ impl AnimationEditor {
             (&mut self.brightness, tr!("Uniforma la luminosità", "Even out the brightness"), tr!("Porta il disco di ogni ripresa allo stesso livello", "Brings each shot's disk to the same level")),
             (&mut self.label, tr!("Data e ora in sovrimpressione", "Date and time overlay"), tr!("Scrive l'ora (UT) della ripresa in basso a sinistra", "Writes the capture time (UT) at the bottom left")),
         ] {
-            ui.horizontal(|ui| {
-                toggle(ui, flag);
-                ui.label(text).on_hover_text(help);
-            });
+            toggle_row(ui, flag, text).on_hover_text(help);
         }
 
         ui.add_space(theme::space::L);

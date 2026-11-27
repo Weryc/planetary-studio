@@ -7,7 +7,7 @@
 
 use crate::instrument::CaptureState;
 use crate::theme::{self, TEXT, TEXT_WEAK};
-use crate::widgets::{caps, primary_button, toggle};
+use crate::widgets::{caps, primary_button, toggle_row};
 use eframe::egui::{self, RichText, Vec2};
 use egui_material_icons::icons::*;
 use ps_core::Image;
@@ -47,10 +47,6 @@ pub struct MonoJob {
 }
 
 impl MonoJob {
-    pub fn lrgb(&self) -> bool {
-        self.items.iter().any(|i| i.role == Role::L)
-    }
-
     /// Merge, returning the colour image with the instant its channels refer to: the one they
     /// were brought to, else the mean of the times known.
     pub fn run(&self) -> Result<Output, monocolor::Error> {
@@ -322,28 +318,16 @@ impl MonoRgbEditor {
                     crate::widgets::segmented(ui, &mut self.system, &options);
                 }
             });
-            ui.horizontal(|ui| {
-                toggle(ui, &mut self.auto_mirror);
-                ui.label(tl("Verso di rotazione automatico")).on_hover_text(tl("Prova i due versi e tiene quello che fa coincidere meglio i dischi dei canali"));
-            });
+            toggle_row(ui, &mut self.auto_mirror, tl("Verso di rotazione automatico")).on_hover_text(tl("Prova i due versi e tiene quello che fa coincidere meglio i dischi dei canali"));
             ui.add_enabled_ui(!self.auto_mirror, |ui| {
-              ui.horizontal(|ui| {
-                toggle(ui, &mut self.mirrored);
-                ui.label(tl("Immagine specchiata")).on_hover_text(tl("Con un diagonale o un riflettore l'immagine può essere specchiata: i dettagli sembrano girare da destra a sinistra"));
-              });
+                toggle_row(ui, &mut self.mirrored, tl("Immagine specchiata")).on_hover_text(tl("Con un diagonale o un riflettore l'immagine può essere specchiata: i dettagli sembrano girare da destra a sinistra"));
             });
         } else {
-            ui.horizontal(|ui| {
-                toggle(ui, &mut self.align);
-                ui.label(tl("Allinea i canali")).on_hover_text(tl("Corregge gli spostamenti fra le immagini con la correlazione di fase, usando L (o G) come riferimento"));
-            });
+            toggle_row(ui, &mut self.align, tl("Allinea i canali")).on_hover_text(tl("Corregge gli spostamenti fra le immagini con la correlazione di fase, usando L (o G) come riferimento"));
         }
         let sizes: Vec<(usize, usize)> = self.rows.iter().filter_map(|r| r.image.as_ref().map(|i| (i.width(), i.height()))).collect();
         if sizes.windows(2).any(|w| w[0] != w[1]) {
-            ui.horizontal(|ui| {
-                toggle(ui, &mut self.resize);
-                ui.label(tl("Ricampiona alla dimensione del riferimento")).on_hover_text(tl("Le immagini più piccole o più grandi vengono portate alla dimensione di L (o di G) con un'interpolazione bilineare"));
-            });
+            toggle_row(ui, &mut self.resize, tl("Ricampiona alla dimensione del riferimento")).on_hover_text(tl("Le immagini più piccole o più grandi vengono portate alla dimensione di L (o di G) con un'interpolazione bilineare"));
         }
 
         ui.add_space(theme::space::L);

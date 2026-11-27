@@ -9,13 +9,15 @@ use std::ops::RangeInclusive;
 
 use theme::lerp_color;
 
-/// iOS-style animated on/off switch.
+/// iOS-style animated on/off switch. It has no text of its own: name it for screen readers
+/// with `labelled_by`, or use [`toggle_row`] for a switch with its label.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(30.0, 17.0), Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Switch, ui.is_enabled(), *on, ""));
     let t = ui.ctx().animate_bool_responsive(response.id, *on);
     let radius = rect.height() / 2.0;
     let painter = ui.painter();
@@ -23,6 +25,23 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let x = egui::lerp(rect.left() + radius..=rect.right() - radius, t);
     painter.circle_filled(Pos2::new(x, rect.center().y), radius - 2.5, Color32::WHITE);
     response
+}
+
+/// A switch followed by its label, on one row. Clicking the label flips the switch too, and
+/// screen readers read the label as the switch's name. The response covers both (for tooltips)
+/// and reports `changed` when the switch was flipped.
+pub fn toggle_row(ui: &mut Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> Response {
+    ui.horizontal(|ui| {
+        let switch = toggle(ui, on);
+        let label = ui.add(egui::Label::new(label).sense(Sense::click()));
+        let mut switch = switch.labelled_by(label.id);
+        if label.clicked() {
+            *on = !*on;
+            switch.mark_changed();
+        }
+        switch | label
+    })
+    .inner
 }
 
 /// A pill of mutually exclusive options. Returns true if the value changed.
@@ -248,8 +267,10 @@ impl<'a, N: emath::Numeric> ParamSlider<'a, N> {
     }
 }
 
-fn fmt_default(v: f64, decimals: usize) -> String {
-    format!("{v:.decimals$}").replace('.', ",")
+/// A value for reading: with the decimal comma in Italian, the point in English.
+pub(crate) fn fmt_default(v: f64, decimals: usize) -> String {
+    let text = format!("{v:.decimals$}");
+    if ps_core::i18n::is_en() { text } else { text.replace('.', ",") }
 }
 
 /// How the large histograms (levels, curves) are drawn.

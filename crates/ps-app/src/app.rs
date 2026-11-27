@@ -38,15 +38,21 @@ const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O)
 pub(crate) const EXPORT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
 pub(crate) const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
-/// The platform's standard shortcut for preferences (⌘, on macOS, Ctrl+, elsewhere).
 const HELP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Questionmark);
+/// The platform's standard shortcut for preferences (⌘, on macOS, Ctrl+, elsewhere).
 const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 const FIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F);
 const ACTUAL_SIZE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1);
 /// Export next to the original, in the last format used.
 pub(crate) const QUICK_EXPORT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::E);
-/// Keys 1‥5 pick the panel's areas.
-const AREA_KEYS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+/// Keys 1‥8 pick the panel's tabs, in the order shown (the module areas, then Identifica and
+/// Esporta: at most 6 + 2).
+const AREA_KEYS: [Key; 8] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8];
+/// Zoom on the image (the ⌘ +/− pair scales the whole interface, as egui does by default).
+const ZOOM_IN: [Key; 2] = [Key::Plus, Key::Equals];
+const ZOOM_OUT: Key = Key::Minus;
+/// The step of the zoom buttons and keys.
+const ZOOM_STEP: f32 = 1.25;
 const TOGGLE_ROI: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::R);
 const SPLIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::S);
 const CROP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::C);
@@ -344,6 +350,9 @@ pub struct PlanetaryStudio {
     psf_preview: PsfPreview,
     io_busy: Option<String>,
     status: String,
+    /// The status line's text when it reports a failure (shown in the error colour until
+    /// another message replaces it).
+    status_error: Option<String>,
     hover: Option<(usize, usize)>,
     backend: String,
     events_tx: Sender<Event>,
@@ -436,6 +445,7 @@ impl PlanetaryStudio {
             psf_preview: PsfPreview::default(),
             io_busy: None,
             status: String::new(),
+            status_error: None,
             hover: None,
             backend,
             events_tx,
@@ -551,6 +561,13 @@ impl PlanetaryStudio {
             self.status = tl("Un'altra operazione sui file è in corso: attendi che finisca.").to_string();
         }
         busy
+    }
+
+    /// A failure, in the status line (in the error colour) and in the log.
+    fn report_error(&mut self, message: String) {
+        ps_core::log::error("app", &message);
+        self.status_error = Some(message.clone());
+        self.status = message;
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -713,7 +730,7 @@ impl PlanetaryStudio {
         let mosaic = match crate::mosaic_ui::read(path) {
             Ok(m) => m,
             Err(e) => {
-                self.status = tr!("Impossibile aprire {}: {e}", "Cannot open {}: {e}", file_name(path));
+                self.report_error(tr!("Impossibile aprire {}: {e}", "Cannot open {}: {e}", file_name(path)));
                 return;
             }
         };
@@ -1066,13 +1083,13 @@ impl PlanetaryStudio {
         let picked = crate::dialog::FileDialog::new().set_title(tl("Salva impostazioni")).set_file_name("impostazioni.pspipe").add_filter(tl("Impostazioni"), &["pspipe"]).save_file();
         if let Some(path) = picked {
             let json = serde_json::to_string_pretty(&self.pipeline).expect("pipeline serialises");
-            self.status = match std::fs::write(&path, json) {
+            match std::fs::write(&path, json) {
                 Ok(()) => {
                     self.clean_pipeline = self.pipeline.clone();
-                    tr!("impostazioni salvate in {}", "settings saved to {}", file_name(&path))
+                    self.status = tr!("impostazioni salvate in {}", "settings saved to {}", file_name(&path));
                 }
-                Err(e) => tr!("salvataggio fallito: {e}", "saving failed: {e}"),
-            };
+                Err(e) => self.report_error(tr!("salvataggio fallito: {e}", "saving failed: {e}")),
+            }
         }
     }
 
@@ -1080,13 +1097,13 @@ impl PlanetaryStudio {
         let picked = crate::dialog::FileDialog::new().set_title(tl("Carica impostazioni")).add_filter(tl("Impostazioni"), &["pspipe"]).pick_file();
         let Some(path) = picked else { return };
         let parsed = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Pipeline>(&s).map_err(|e| e.to_string()));
-        self.status = match parsed {
+        match parsed {
             Ok(p) => {
                 self.pipeline = p;
-                tr!("impostazioni {} caricate", "settings {} loaded", file_name(&path))
+                self.status = tr!("impostazioni {} caricate", "settings {} loaded", file_name(&path));
             }
-            Err(e) => tr!("file di impostazioni non valido: {e}", "invalid settings file: {e}"),
-        };
+            Err(e) => self.report_error(tr!("file di impostazioni non valido: {e}", "invalid settings file: {e}")),
+        }
     }
 
     // ---- automatic settings ------------------------------------------------------------
@@ -1157,10 +1174,9 @@ impl PlanetaryStudio {
     /// Whether the settings are the pre-processed ones, the raw starting point, or neither.
     fn opening_state(&self) -> panels::Opening {
         let Some(doc) = &self.document else { return panels::Opening::Raw };
-        let bare = |p: &Pipeline| Pipeline { layers: Vec::new(), ..p.clone() };
-        if doc.preprocessed.as_ref().is_some_and(|p| bare(p) == bare(&self.pipeline)) {
+        if doc.preprocessed.as_ref().is_some_and(|p| same_but_layers(p, &self.pipeline)) {
             panels::Opening::Preprocessed
-        } else if bare(&self.starting_point(doc.kind, &doc.analysis)) == bare(&self.pipeline) {
+        } else if same_but_layers(&self.starting_point(doc.kind, &doc.analysis), &self.pipeline) {
             panels::Opening::Raw
         } else {
             panels::Opening::Modified
@@ -1185,7 +1201,7 @@ impl PlanetaryStudio {
         self.pipeline = restructure(doc.kind, &doc.analysis, &self.pipeline);
         if was_pre {
             self.apply_preprocess();
-        } 
+        }
     }
 
     /// Whether the settings are still the pre-processed ones, or the automatic ones.
@@ -1390,7 +1406,7 @@ impl PlanetaryStudio {
                 self.refresh_subject(follows);
                 self.equipment_changed();
             }
-            Err(e) => self.status = tr!("impossibile leggere {}: {e}", "cannot read {}: {e}", file_name(path)),
+            Err(e) => self.report_error(tr!("impossibile leggere {}: {e}", "cannot read {}: {e}", file_name(path))),
         }
     }
 
@@ -1631,6 +1647,11 @@ impl PlanetaryStudio {
                     self.doc_title = title;
                     if mosaic.is_none() && derotated.is_none() {
                         self.prefs.remember_file(path.clone(), &display);
+                        // Its thumbnail is the new one (the file may have changed), and the
+                        // images that left the list take theirs with them.
+                        self.recent_textures.remove(&path);
+                        let recents = &self.prefs.recent_files;
+                        self.recent_textures.retain(|p, _| recents.iter().any(|r| &r.path == p));
                     }
                     let viewer = Viewer::new(ctx, Arc::new(display), image.width(), image.height());
                     // An updated mosaic keeps its processing, its type and its export name.
@@ -1755,9 +1776,8 @@ impl PlanetaryStudio {
                     }
                 }
                 Event::Failed(message) => {
-                    ps_core::log::error("app", &message);
                     self.exporting = None;
-                    self.status = message;
+                    self.report_error(message);
                 }
             }
         }
@@ -1981,13 +2001,22 @@ impl PlanetaryStudio {
                 self.layer_tool = LayerTool::None;
             }
         }
-        // 1‥6: the panel's areas, in the order shown.
+        // 1‥8: the panel's tabs, in the order shown (the numbers in their tooltips).
         if let Some(doc) = &self.document {
-            let areas: Vec<String> = self.prefs.panel_layout(doc.kind, doc.source.is_mono()).iter().map(|(g, _)| g.name().to_string()).collect();
-            for (key, name) in AREA_KEYS.iter().zip(areas) {
+            let tabs = self.prefs.panel_tabs(doc.kind, doc.source.is_mono());
+            for (key, group) in AREA_KEYS.iter().zip(tabs) {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, *key)) {
-                    self.prefs.current_area = name;
+                    self.prefs.current_area = group.name().to_string();
                 }
+            }
+        }
+        if let Some(doc) = &mut self.document {
+            let (zoom_in, zoom_out) = ctx.input_mut(|i| (ZOOM_IN.iter().any(|k| i.consume_key(Modifiers::NONE, *k)), i.consume_key(Modifiers::NONE, ZOOM_OUT)));
+            if zoom_in {
+                doc.viewer.set_zoom(doc.viewer.zoom() * ZOOM_STEP);
+            }
+            if zoom_out {
+                doc.viewer.set_zoom(doc.viewer.zoom() / ZOOM_STEP);
             }
         }
         if ctx.input_mut(|i| i.consume_shortcut(&CROP)) && !self.cropping {
@@ -2360,36 +2389,32 @@ impl PlanetaryStudio {
 
     /// The list of shortcuts, as shown in the Help menu and in its own window.
     fn shortcut_rows(ui: &mut egui::Ui, ctx: &egui::Context) {
-                let f = |k: &KeyboardShortcut| ctx.format_shortcut(k);
-                let alt = tr!("{} (tieni)", "{} (hold)", theme::alt_key());
-                let open_export = format!("{} / {}", f(&OPEN), f(&EXPORT));
-                let quick_export = f(&QUICK_EXPORT);
-                let fit_actual = format!("F / {}", f(&ACTUAL_SIZE));
-                let undo_redo = format!("{} / {}", f(&UNDO), f(&REDO));
-                let settings = f(&SETTINGS);
-                for (keys, what) in [
-                    (open_export.as_str(), tl("Apri / esporta come…")),
-                    (quick_export.as_str(), tl("Esporta accanto all'originale")),
-                    ("1 … 6", tl("Aree del pannello")),
-                    (undo_redo.as_str(), tl("Annulla / ripeti")),
-                    (settings.as_str(), tl("Impostazioni")),
-                    (tl("Spazio (tieni)"), tl("Mostra l'originale")),
-                    ("S", tl("Vista divisa prima/dopo")),
-                    ("R", tl("Anteprima solo su una regione (ROI)")),
-                    ("C", tl("Ritaglia (Invio applica, Esc annulla)")),
-                    ("[ / ]", tl("Pennello più piccolo / più grande")),
-                    (alt.as_str(), tl("Il pennello toglie invece di aggiungere")),
-                    (fit_actual.as_str(), tl("Adatta / 100 %")),
-                    (tl("Doppio clic su un titolo"), tl("Escludi o riattiva il modulo")),
-                    (tl("Rotella, pinch"), "Zoom"),
-                    (tl("Tasto destro, trascina"), tl("Sposta la vista")),
-                    (tl("Doppio clic su un cursore"), tl("Valore predefinito")),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(keys).monospace().color(ACCENT));
-                        ui.label(what);
-                    });
-                }
+        let f = |k: &KeyboardShortcut| ctx.format_shortcut(k);
+        let pair = |a: &KeyboardShortcut, b: &KeyboardShortcut| format!("{} / {}", f(a), f(b));
+        let rows = [
+            (pair(&OPEN, &EXPORT), tl("Apri / esporta come…")),
+            (f(&QUICK_EXPORT), tl("Esporta accanto all'originale")),
+            (format!("1 … {}", AREA_KEYS.len()), tl("Schede del pannello")),
+            (pair(&UNDO, &REDO), tl("Annulla / ripeti")),
+            (f(&SETTINGS), tl("Impostazioni")),
+            (tl("Spazio (tieni)").to_string(), tl("Mostra l'originale")),
+            (f(&SPLIT), tl("Vista divisa prima/dopo")),
+            (f(&TOGGLE_ROI), tl("Anteprima solo su una regione (ROI)")),
+            (f(&CROP), tl("Ritaglia (Invio applica, Esc annulla)")),
+            ("[ / ]".to_string(), tl("Pennello più piccolo / più grande")),
+            (tr!("{} (tieni)", "{} (hold)", theme::alt_key()), tl("Il pennello toglie invece di aggiungere")),
+            (format!("+ / − · {}", pair(&FIT, &ACTUAL_SIZE)), tl("Ingrandisci, riduci · adatta / 100 %")),
+            (tl("Doppio clic su un titolo").to_string(), tl("Escludi o riattiva il modulo")),
+            (tl("Rotella, pinch").to_string(), "Zoom"),
+            (tl("Tasto destro, trascina").to_string(), tl("Sposta la vista")),
+            (tl("Doppio clic su un cursore").to_string(), tl("Valore predefinito")),
+        ];
+        for (keys, what) in rows {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(keys).monospace().color(ACCENT));
+                ui.label(what);
+            });
+        }
     }
 
     /// The shortcuts in a window of their own, opened with `?`.
@@ -2449,6 +2474,11 @@ impl PlanetaryStudio {
         }
     }
 
+    /// The thumbnail of a recent image, loaded once.
+    fn recent_texture(&mut self, ctx: &egui::Context, r: &crate::prefs::RecentFile) -> egui::TextureId {
+        self.recent_textures.entry(r.path.clone()).or_insert_with(|| ctx.load_texture(format!("recent-{}", r.path.display()), ColorImage::from_rgb(r.size, &r.thumb), egui::TextureOptions::LINEAR)).id()
+    }
+
     /// The "Apri recente" submenu of the File menu.
     fn recent_menu(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let recents = self.prefs.recent_files.clone();
@@ -2457,12 +2487,9 @@ impl PlanetaryStudio {
         ui.add_enabled_ui(!recents.is_empty(), |ui| {
             ui.menu_button((ICON_HISTORY.rich_text(), tr!("Apri recente", "Open recent")), |ui| {
                 for r in &recents {
-                    let tex = self.recent_textures.entry(r.path.clone()).or_insert_with(|| {
-                        let image = ColorImage::from_rgb(r.size, &r.thumb);
-                        ctx.load_texture(format!("recent-{}", r.path.display()), image, egui::TextureOptions::LINEAR)
-                    });
+                    let tex = self.recent_texture(ctx, r);
                     ui.horizontal(|ui| {
-                        ui.image((tex.id(), Vec2::new(r.size[0] as f32, r.size[1] as f32) * 0.75));
+                        ui.image((tex, Vec2::new(r.size[0] as f32, r.size[1] as f32) * 0.75));
                         if ui.add_enabled(free, egui::Button::new(file_name(&r.path)).frame(false)).on_hover_text(r.path.display().to_string()).clicked() {
                             picked = Some(r.path.clone());
                         }
@@ -2543,7 +2570,7 @@ impl PlanetaryStudio {
                 }
                 ui.separator();
                 let has_doc = self.document.is_some();
-                if ui.add_enabled(has_doc && !self.cropping, egui::Button::new((ICON_CROP.rich_text(), tl("Ritaglia"))).shortcut_text("C")).clicked() {
+                if ui.add_enabled(has_doc && !self.cropping, egui::Button::new((ICON_CROP.rich_text(), tl("Ritaglia"))).shortcut_text(ctx.format_shortcut(&CROP))).clicked() {
                     self.start_crop();
                 }
                 if ui.add_enabled(has_doc, egui::Button::new((ICON_ROTATE_RIGHT.rich_text(), tl("Ruota di 90° in senso orario")))).clicked() {
@@ -2608,7 +2635,6 @@ impl PlanetaryStudio {
                     } else {
                         tl("Fissa il risultato attuale come versione A, continua a modificare (B) e confrontale: poi tieni quella che preferisci")
                     };
-                    let tip = format!("{tip} ({})", ctx.format_shortcut(&SPLIT));
                     if ui.add_enabled_ui(can_compare, |ui| tool_button(ui, ICON_COMPARE, tl("Confronta"), comparing)).inner.on_hover_text(tip).clicked() {
                         if comparing {
                             self.end_comparison(ctx, false);
@@ -2616,7 +2642,7 @@ impl PlanetaryStudio {
                             self.take_snapshot(ctx);
                         }
                     }
-                    if tool_button(ui, ICON_CROP, tl("Ritaglia"), self.cropping).on_hover_text(tl("Ritaglia e ruota (C)")).clicked() && !self.cropping {
+                    if tool_button(ui, ICON_CROP, tl("Ritaglia"), self.cropping).on_hover_text(format!("{} ({})", tl("Ritaglia e ruota"), ctx.format_shortcut(&CROP))).clicked() && !self.cropping {
                         self.start_crop();
                     }
                     // On by itself, or while its tab is the one showing (like the burnt pixels while a curve is dragged).
@@ -2647,6 +2673,16 @@ impl PlanetaryStudio {
         self.show_clipping || self.tone_dragging
     }
 
+    /// The status message, in the error colour while it reports a failure.
+    fn status_label(&self, ui: &mut egui::Ui) {
+        let failed = self.status_error.as_deref() == Some(self.status.as_str());
+        if failed {
+            ui.label(RichText::new(format!("{} {}", ICON_ERROR.codepoint, self.status)).small().color(ui.visuals().error_fg_color));
+        } else {
+            ui.label(RichText::new(&self.status).small().color(TEXT_WEAK));
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if let Some(busy) = &self.io_busy {
@@ -2665,10 +2701,10 @@ impl PlanetaryStudio {
                 ui.label(RichText::new(info).small().color(TEXT_WEAK));
                 if !self.status.is_empty() {
                     ui.separator();
-                    ui.label(RichText::new(&self.status).small().color(TEXT_WEAK));
+                    self.status_label(ui);
                 }
             } else {
-                ui.label(RichText::new(&self.status).small().color(TEXT_WEAK));
+                self.status_label(ui);
             }
             if let Some(p) = self.worker.progress() {
                 ui.separator();
@@ -3013,8 +3049,9 @@ impl PlanetaryStudio {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = rgap;
                             for r in row {
-                                let tex = self.recent_textures.entry(r.path.clone()).or_insert_with(|| ctx.load_texture(format!("recent-{}", r.path.display()), ColorImage::from_rgb(r.size, &r.thumb), egui::TextureOptions::LINEAR));
+                                let tex = self.recent_texture(ctx, r);
                                 let (rect, response) = ui.allocate_exact_size(egui::vec2(rw, 60.0), egui::Sense::click());
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, file_name(&r.path)));
                                 let hovered = response.hovered();
                                 ui.painter().rect(
                                     rect,
@@ -3029,7 +3066,7 @@ impl PlanetaryStudio {
                                 let (tw, th) = (r.size[0] as f32, r.size[1] as f32);
                                 let k = (48.0 / tw.max(1.0)).min(48.0 / th.max(1.0)).min(1.0);
                                 let img_rect = egui::Rect::from_center_size(square.center(), egui::vec2(tw * k, th * k));
-                                ui.painter().image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                                ui.painter().image(tex, img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                                 let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(square.right_top() + egui::vec2(8.0, 0.0), rect.right_bottom() - egui::vec2(6.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
                                 inner.add(egui::Label::new(RichText::new(file_name(&r.path)).size(theme::size::SMALL).color(TEXT)).wrap());
                                 if response.on_hover_text(r.path.display().to_string()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -3241,17 +3278,17 @@ impl eframe::App for PlanetaryStudio {
                 }
                 let viewer = &mut doc.viewer;
                 float(ui, "zoom-bar", canvas.right_bottom() - Vec2::new(12.0, 12.0), egui::Align2::RIGHT_BOTTOM, &mut |ui| {
-                    if icon_button(ui, ICON_ZOOM_OUT, tl("Riduci")).clicked() {
-                        viewer.set_zoom(viewer.zoom() / 1.25);
+                    if icon_button(ui, ICON_ZOOM_OUT, &format!("{} (−)", tl("Riduci"))).clicked() {
+                        viewer.set_zoom(viewer.zoom() / ZOOM_STEP);
                     }
                     let zoom_label = RichText::new(format!("{:.0}%", viewer.zoom() * 100.0)).monospace().color(TEXT);
                     if ui.add(egui::Button::new(zoom_label).frame(false)).on_hover_text(tr!("Dimensione reale ({})", "Actual size ({})", ctx.format_shortcut(&ACTUAL_SIZE))).clicked() {
                         viewer.set_zoom(1.0);
                     }
-                    if icon_button(ui, ICON_ZOOM_IN, tl("Ingrandisci")).clicked() {
-                        viewer.set_zoom(viewer.zoom() * 1.25);
+                    if icon_button(ui, ICON_ZOOM_IN, &format!("{} (+)", tl("Ingrandisci"))).clicked() {
+                        viewer.set_zoom(viewer.zoom() * ZOOM_STEP);
                     }
-                    if tool_button(ui, ICON_FIT_SCREEN, tl("Adatta"), false).on_hover_text(tl("Adatta alla finestra (F)")).clicked() {
+                    if tool_button(ui, ICON_FIT_SCREEN, tl("Adatta"), false).on_hover_text(format!("{} ({})", tl("Adatta alla finestra"), ctx.format_shortcut(&FIT))).clicked() {
                         viewer.request_fit();
                     }
                 });
@@ -3351,6 +3388,27 @@ impl eframe::App for PlanetaryStudio {
 }
 
 /// Show `path` in the system's file manager.
+/// The same settings in `a` and `b`, the masks aside. Compared in place, since this runs every
+/// frame: copying the pipelines would copy the masks' brush strokes too.
+fn same_but_layers(a: &Pipeline, b: &Pipeline) -> bool {
+    // Spelled out field by field so that a new module cannot be forgotten here.
+    let Pipeline { align, bxt, deconv, denoise, wavelet, smart, contrast, dering, tone, curves, photocolor, color, layers: _, mineral, suncolor } = a;
+    *align == b.align
+        && *bxt == b.bxt
+        && *deconv == b.deconv
+        && *denoise == b.denoise
+        && *wavelet == b.wavelet
+        && *smart == b.smart
+        && *contrast == b.contrast
+        && *dering == b.dering
+        && *tone == b.tone
+        && *curves == b.curves
+        && *photocolor == b.photocolor
+        && *color == b.color
+        && *mineral == b.mineral
+        && *suncolor == b.suncolor
+}
+
 fn reveal(path: &Path) {
     let mut cmd;
     if cfg!(target_os = "macos") {

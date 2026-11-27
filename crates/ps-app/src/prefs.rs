@@ -3,7 +3,7 @@
 use ps_core::i18n::{Lang, tl};
 use ps_core::tr;
 use crate::theme::{self, ACCENT, BORDER, SUCCESS, TEXT, TEXT_WEAK};
-use crate::widgets::{caps, note, segmented, toggle};
+use crate::widgets::{caps, note, segmented, toggle_row};
 use eframe::egui::{self, RichText, Stroke};
 use egui_material_icons::MaterialIcon;
 use egui_material_icons::icons::*;
@@ -414,6 +414,12 @@ impl Preferences {
         out
     }
 
+    /// The panel's tabs, in the order shown: the module areas, then Identifica and Esporta.
+    /// Keys 1‥8 and the numbers in the tabs' tooltips follow this order.
+    pub fn panel_tabs(&self, kind: ImageKind, mono: bool) -> Vec<Group> {
+        self.panel_layout(kind, mono).into_iter().map(|(g, _)| g).chain([Group::Identify, Group::Export]).collect()
+    }
+
     /// The pipeline actually processed: modules not shown are switched off.
     pub fn effective(&self, p: &Pipeline, kind: ImageKind, mono: bool) -> Pipeline {
         let mut p = p.clone();
@@ -508,18 +514,9 @@ impl SettingsWindow {
                 self.bxt_section(ui, prefs);
                 ui.add_space(theme::space::L);
                 section(ui, tl("APERTURA DELLE IMMAGINI"));
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut prefs.auto_settings);
-                    ui.label(tl("Apri le immagini già preelaborate (nitidezza, rumore, colore, livelli, nord in alto)"));
-                });
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut prefs.adapt_to_image);
-                    ui.label(tl("Mostra solo i moduli adatti all'immagine aperta"));
-                });
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut prefs.identify_tab_on_open);
-                    ui.label(tl("Apri subito la scheda «Identifica e annota» se conosco oggetto e data"));
-                });
+                toggle_row(ui, &mut prefs.auto_settings, tl("Apri le immagini già preelaborate (nitidezza, rumore, colore, livelli, nord in alto)"));
+                toggle_row(ui, &mut prefs.adapt_to_image, tl("Mostra solo i moduli adatti all'immagine aperta"));
+                toggle_row(ui, &mut prefs.identify_tab_on_open, tl("Apri subito la scheda «Identifica e annota» se conosco oggetto e data"));
                 ui.add_space(theme::space::L);
                 section(ui, tl("I TUOI DATI"));
                 note(ui, tl("Compaiono nelle annotazioni stampate sull'immagine, quando i campi della scheda «Identifica e annota» sono vuoti."));
@@ -536,10 +533,7 @@ impl SettingsWindow {
                 }
                 ui.add_space(theme::space::L);
                 section(ui, tl("PRESTAZIONI"));
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut prefs.use_gpu);
-                    ui.label(tl("Usa la scheda grafica (GPU)"));
-                });
+                toggle_row(ui, &mut prefs.use_gpu, tl("Usa la scheda grafica (GPU)"));
                 note(
                     ui,
                     &match ps_core::gpu::status() {
@@ -553,22 +547,13 @@ impl SettingsWindow {
                         ),
                     },
                 );
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut prefs.fast_preview);
-                    ui.label(tl("Anteprima rapida mentre muovi un cursore"));
-                });
+                toggle_row(ui, &mut prefs.fast_preview, tl("Anteprima rapida mentre muovi un cursore"));
                 note(ui, tl("Durante il trascinamento elabora l'immagine ridotta (approssimata); al rilascio torna a piena risoluzione."));
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut prefs.memory_saving);
-                    ui.label(tl("Risparmia memoria"));
-                });
+                toggle_row(ui, &mut prefs.memory_saving, tl("Risparmia memoria"));
                 note(ui, tl("Tiene in memoria solo i passi lenti (deconvoluzione, rumore, wavelet…) e ricalcola quelli rapidi. Utile con immagini grandi e poca RAM."));
                 ui.add_space(theme::space::L);
                 section(ui, tl("PANNELLO"));
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut prefs.one_group_open);
-                    ui.label(tl("Tieni aperta una sola scheda alla volta"));
-                });
+                toggle_row(ui, &mut prefs.one_group_open, tl("Tieni aperta una sola scheda alla volta"));
             });
         });
         if response.should_close() {
@@ -604,12 +589,9 @@ impl SettingsWindow {
     fn bxt_section(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
         section(ui, "BLURXTERMINATOR");
         let mut enabled = prefs.visibility(Stage::Bxt) != Visibility::Hidden;
-        ui.horizontal(|ui| {
-            if toggle(ui, &mut enabled).changed() {
-                prefs.set_visibility(Stage::Bxt, if enabled { Visibility::Visible } else { Visibility::Hidden });
-            }
-            ui.label(tl("Usa BlurXTerminator (strumento a riga di comando rc-astro)"));
-        });
+        if toggle_row(ui, &mut enabled, tl("Usa BlurXTerminator (strumento a riga di comando rc-astro)")).changed() {
+            prefs.set_visibility(Stage::Bxt, if enabled { Visibility::Visible } else { Visibility::Hidden });
+        }
         ui.label(
             RichText::new(tl("Richiede il tool stand-alone di RC Astro e una licenza attiva di BlurXTerminator."))
                 .small()

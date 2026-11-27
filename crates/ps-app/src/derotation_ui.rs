@@ -231,6 +231,28 @@ fn thumbnail(img: &Image, side: usize) -> ColorImage {
 }
 
 impl DerotationEditor {
+    /// Something runs in the background (for the tests).
+    #[cfg(test)]
+    #[allow(dead_code)] // used by app_tests.rs, kept out of the published sources
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.is_some() || self.running
+    }
+
+    /// Shows capture `i` (for the tests).
+    #[cfg(test)]
+    #[allow(dead_code)] // used by app_tests.rs, kept out of the published sources
+    pub(crate) fn show_capture(&mut self, i: usize) {
+        self.selected = i;
+        self.view = View::Capture;
+    }
+
+    /// Shows the map (for the tests).
+    #[cfg(test)]
+    #[allow(dead_code)] // used by app_tests.rs, kept out of the published sources
+    pub(crate) fn show_map(&mut self) {
+        self.view = View::Map;
+    }
+
 
 
 

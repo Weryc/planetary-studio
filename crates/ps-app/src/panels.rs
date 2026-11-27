@@ -7,7 +7,7 @@ use crate::prefs::{Group, stage_icon};
 use crate::theme::{self, ACCENT, ACCENT_DIM, BG, BORDER, SUCCESS, SURFACE_HOVER, TEXT, TEXT_WEAK, WARNING};
 use std::collections::HashMap;
 use crate::naming::NameKeyword;
-use crate::widgets::{Backdrop, Histogram, HistogramMode, ParamSlider, caps, curve_editor, icon_button, note, primary_button, segmented, subheading, toggle};
+use crate::widgets::{Backdrop, Histogram, HistogramMode, ParamSlider, caps, curve_editor, icon_button, note, primary_button, segmented, subheading, toggle, toggle_row};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 use egui_material_icons::MaterialIcon;
 use egui_material_icons::icons::*;
@@ -293,9 +293,10 @@ fn switch_row(ui: &mut Ui, on: &mut bool, title: &str, state: (&str, Color32), m
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                changed = toggle(ui, on).changed();
+                let switch = toggle(ui, on);
                 let size = if minor { theme::size::SMALL + 1.0 } else { theme::size::BODY };
-                ui.label(RichText::new(title).size(size).color(if minor { TEXT_WEAK } else { TEXT }));
+                let label = ui.label(RichText::new(title).size(size).color(if minor { TEXT_WEAK } else { TEXT }));
+                changed = switch.labelled_by(label.id).changed();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(state.0).size(size).strong().color(state.1));
                     extra(ui);
@@ -351,6 +352,7 @@ pub fn area_tabs(ui: &mut Ui, areas: &[(Group, usize)], current: &mut Group) {
                 painter.circle_filled(badge, 7.0, theme::SUCCESS);
                 painter.text(badge, egui::Align2::CENTER_CENTER, count.to_string(), egui::FontId::proportional(9.5), Color32::BLACK);
             }
+            response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Tab, true, selected, name));
             let tip = format!("{} ({}){}", group.label(), k + 1, if *count > 0 { tr!(" · {count} attivi", " · {count} active") } else { String::new() });
             if response.on_hover_text(tip).clicked() {
                 *current = *group;
@@ -677,10 +679,7 @@ pub fn bxt_body(ui: &mut Ui, p: &mut BxtParams, configured: bool, running: Optio
         ui.label(RichText::new(status).size(theme::size::SMALL).color(if running.is_some() { ACCENT } else { TEXT_WEAK }));
     });
     ui.add_space(theme::space::XS);
-    ui.horizontal(|ui| {
-        toggle(ui, &mut p.lunar_planetary);
-        ui.label(tl("Modalità Luna e pianeti")).on_hover_text(tl("--lunar-planetary: modello dedicato (rc-astro 2.6 o successivo)"));
-    });
+    toggle_row(ui, &mut p.lunar_planetary, tl("Modalità Luna e pianeti")).on_hover_text(tl("--lunar-planetary: modello dedicato (rc-astro 2.6 o successivo)"));
     ui.add_enabled_ui(!p.correct_only, |ui| {
         ParamSlider::new(tl("Nitidezza"), &mut p.sharpen_nonstellar, 0.0..=1.0, 1.0).help(tl("--sharpen-nonstellar: quanto rendere nitidi i dettagli estesi")).show(ui);
     });
@@ -695,14 +694,8 @@ pub fn bxt_body(ui: &mut Ui, p: &mut BxtParams, configured: bool, running: Optio
             .show(ui);
     }
     advanced(ui, "bxt-advanced", tl("AVANZATE"), false, |ui| {
-        ui.horizontal(|ui| {
-            toggle(ui, &mut p.auto_psf);
-            ui.label(tl("PSF stimata da BlurXTerminator")).on_hover_text(tl("La stima usa le stelle: utile solo se nell'immagine ce ne sono"));
-        });
-        ui.horizontal(|ui| {
-            toggle(ui, &mut p.correct_only);
-            ui.label(tl("Solo correzione (senza aumentare la nitidezza)"));
-        });
+        toggle_row(ui, &mut p.auto_psf, tl("PSF stimata da BlurXTerminator")).on_hover_text(tl("La stima usa le stelle: utile solo se nell'immagine ce ne sono"));
+        toggle_row(ui, &mut p.correct_only, tl("Solo correzione (senza aumentare la nitidezza)"));
         ui.add_enabled_ui(!p.correct_only, |ui| {
             ParamSlider::new(tl("Nitidezza stelle"), &mut p.sharpen_stars, 0.0..=0.7, 0.0).show(ui);
         });
@@ -875,17 +868,14 @@ fn deconvolution_advanced(ui: &mut Ui, p: &mut DeconvParams, auto: &DeconvParams
             ParamSlider::new(tl("Apertura"), aperture_mm, 50.0..=1000.0, 235.0).decimals(0).suffix(" mm").show(ui);
             ParamSlider::new(tl("Lunghezza d'onda"), wavelength_nm, 350.0..=1000.0, 550.0).decimals(0).suffix(" nm").show(ui);
             ParamSlider::new(tl("Campionamento"), arcsec_per_px, 0.02..=1.0, 0.1).decimals(3).logarithmic().suffix(" ″/px").show(ui);
-            ParamSlider::new(tl("Ostruzione"), obstruction, 0.0..=0.6, 0.33).help(tl("Diametro dell'ostruzione centrale / apertura")).show(ui);
+            ParamSlider::new(tl("Ostruzione"), obstruction, 0.0..=0.6, 0.33).help(tl("Diametro dello specchio secondario diviso per l'apertura (0 per i rifrattori)")).show(ui);
         }
     }
 
     match p.algorithm {
         DeconvAlgorithm::RichardsonLucy => {
             field_label(ui, tl("Iterazioni"));
-            ui.horizontal(|ui| {
-                toggle(ui, &mut p.auto_stop);
-                ui.label(tl("Fermati da sola")).on_hover_text(tl("Si ferma quando l'immagine è ricostruita fino al livello del rumore: oltre si amplificherebbe solo rumore"));
-            });
+            toggle_row(ui, &mut p.auto_stop, tl("Fermati da sola")).on_hover_text(tl("Si ferma quando l'immagine è ricostruita fino al livello del rumore: oltre si amplificherebbe solo rumore"));
             let label = if p.auto_stop { tl("Al massimo") } else { tl("Iterazioni") };
             ParamSlider::new(label, &mut p.iterations, 1..=150, auto.iterations).decimals(0).suffix(" it").help(tl("Con l'arresto automatico è solo il limite; senza, è il numero di passi")).show(ui);
             if let Some(r) = report.filter(|r| r.iterations > 0) {
@@ -903,10 +893,7 @@ fn deconvolution_advanced(ui: &mut Ui, p: &mut DeconvParams, auto: &DeconvParams
                 .help(tl("Durante le iterazioni, sul bordo e nel cielo (l'area del Dering), la stima non può uscire dall'intervallo dell'immagine osservata: gli anelli non si formano. 0 = spento"))
                 .show(ui);
             ui.add_space(theme::space::S);
-            ui.horizontal(|ui| {
-                toggle(ui, &mut p.accelerate);
-                ui.label(tl("Accelerazione Biggs–Andrews")).on_hover_text(tl("Stessa qualità con molte meno iterazioni"));
-            });
+            toggle_row(ui, &mut p.accelerate, tl("Accelerazione Biggs–Andrews")).on_hover_text(tl("Stessa qualità con molte meno iterazioni"));
             ui.add_space(theme::space::S);
             ParamSlider::new(tl("Regolarizzazione TV"), &mut p.tv_lambda, 0.0..=0.02, auto.tv_lambda)
                 .decimals(4)
@@ -915,10 +902,7 @@ fn deconvolution_advanced(ui: &mut Ui, p: &mut DeconvParams, auto: &DeconvParams
         }
         DeconvAlgorithm::Wiener => {
             field_label(ui, tl("Rumore"));
-            ui.horizontal(|ui| {
-                toggle(ui, &mut p.auto_k);
-                ui.label(tl("Rapporto rumore automatico")).on_hover_text(tl("Calcolato dal rumore misurato sull'immagine"));
-            });
+            toggle_row(ui, &mut p.auto_k, tl("Rapporto rumore automatico")).on_hover_text(tl("Calcolato dal rumore misurato sull'immagine"));
             ui.add_enabled_ui(!p.auto_k, |ui| {
                 ParamSlider::new(tl("Rapporto rumore"), &mut p.wiener_k, 0.0001..=0.5, 0.01).decimals(4).logarithmic().help(tl("Più alto = più morbido e meno rumore")).show(ui);
             });
@@ -1306,20 +1290,11 @@ fn smart_rest(ui: &mut Ui, p: &mut SmartParams, view: &mut SmartView, legend: Op
     }
     advanced(ui, "smart-advanced", tl("AVANZATE"), false, |ui| {
         let mut leave_sky = !p.include_sky;
-        ui.horizontal(|ui| {
-            toggle(ui, &mut leave_sky);
-            ui.label(tl("Escludi il cielo")).on_hover_text(tl("Rende nitidi solo pianeta, anelli e lune. Il cielo contiene solo rumore, e la nitidezza lì farebbe solo grana e aloni accanto al bordo"));
-        });
+        toggle_row(ui, &mut leave_sky, tl("Escludi il cielo")).on_hover_text(tl("Rende nitidi solo pianeta, anelli e lune. Il cielo contiene solo rumore, e la nitidezza lì farebbe solo grana e aloni accanto al bordo"));
         p.include_sky = !leave_sky;
         hint(ui, if leave_sky { tl("Il cielo resta com'è, perché lì c'è solo rumore.") } else { tl("La nitidezza agisce anche sul cielo e sulle zone scure.") });
-        ui.horizontal(|ui| {
-            toggle(ui, &mut p.adaptive);
-            ui.label(tl("Segui le zone")).on_hover_text(tl("Rinforza ogni scala solo dove contiene dettaglio vero e non rumore. Spento = la stessa nitidezza ovunque"));
-        });
-        ui.horizontal(|ui| {
-            toggle(ui, &mut p.protect_highlights);
-            ui.label(tl("Proteggi i bianchi")).on_hover_text(tl("Le zone più luminose si avvicinano al bianco senza mai bruciarsi, così si può spingere la nitidezza del resto"));
-        });
+        toggle_row(ui, &mut p.adaptive, tl("Segui le zone")).on_hover_text(tl("Rinforza ogni scala solo dove contiene dettaglio vero e non rumore. Spento = la stessa nitidezza ovunque"));
+        toggle_row(ui, &mut p.protect_highlights, tl("Proteggi i bianchi")).on_hover_text(tl("Le zone più luminose si avvicinano al bianco senza mai bruciarsi, così si può spingere la nitidezza del resto"));
         color_mode(ui, &mut p.color);
     });
 }
@@ -2271,10 +2246,7 @@ fn mask_editor(
     if mask.shape != MaskShape::Empty {
         ParamSlider::new(tl("Sfumatura"), &mut mask.feather, 0.0..=40.0, 4.0).decimals(1).suffix(" px").help(tl("Morbidezza del bordo della forma")).show(ui);
     }
-    ui.horizontal(|ui| {
-        toggle(ui, &mut mask.invert);
-        ui.label(tl("Inverti"));
-    });
+    toggle_row(ui, &mut mask.invert, tl("Inverti"));
 }
 
 /// Temporary memory flag: the selected mask's tools were on screen this frame.
@@ -2299,10 +2271,7 @@ fn mask_tools(
     }
     let mut show = is_selected && *show_mask;
     let mut current_tool = if is_selected { *tool } else { LayerTool::None };
-    ui.horizontal(|ui| {
-        toggle(ui, &mut show);
-        ui.label(tl("Mostra sull'immagine"));
-    });
+    toggle_row(ui, &mut show, tl("Mostra sull'immagine"));
     ui.add_space(theme::space::XS);
     let mut options = vec![(LayerTool::None, Some(ICON_PAN_TOOL), tl("Sposta vista"))];
     if has_shape {
@@ -2429,10 +2398,7 @@ pub fn dering_body(ui: &mut Ui, p: &mut DeringParams, why: &[String], show_ringi
     ui.add_enabled_ui(painted, |ui| {
         ParamSlider::new(tl("Intensità"), &mut p.strength, 0.0..=1.0, 1.0).help(tl("0 = spento, 1 = anello schiarito del tutto")).show(ui);
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(RINGING_SWITCH_SHOWN), true));
-        ui.horizontal(|ui| {
-            toggle(ui, show_ringing);
-            ui.label(tl("Mostra quanto viene schiarito")).on_hover_text(tl("In magenta, quanto viene schiarito ogni punto"));
-        });
+        toggle_row(ui, show_ringing, tl("Mostra quanto viene schiarito")).on_hover_text(tl("In magenta, quanto viene schiarito ogni punto"));
     });
     advanced(ui, "dering-advanced", tl("AVANZATE"), false, |ui| {
         ParamSlider::new(tl("Larghezza anello"), &mut p.width, 0.0..=16.0, 0.0)
