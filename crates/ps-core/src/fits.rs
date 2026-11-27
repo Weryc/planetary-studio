@@ -1,4 +1,4 @@
-//! Minimal FITS primary-HDU reader and 32-bit float writer: 2-D mono or 3-plane RGB cubes.
+//! Minimal FITS primary-HDU reader: 2-D mono or 3-plane RGB cubes (any BITPIX).
 //! Written in-house to avoid a C dependency (cfitsio) on Windows. Lives in the core because
 //! the external-tool bridge (BlurXTerminator) exchanges float FITS files.
 
