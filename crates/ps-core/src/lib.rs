@@ -53,6 +53,7 @@ pub mod psf;
 pub mod resample;
 pub mod selene;
 pub mod spectrum;
+pub mod stats;
 pub mod suncolor;
 pub mod sunmoon;
 pub mod wavelet;

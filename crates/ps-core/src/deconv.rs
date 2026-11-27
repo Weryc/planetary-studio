@@ -258,8 +258,30 @@ fn gpu_richardson_lucy(d: &[f32], blur: &Blur, w: usize, h: usize, p: &DeconvPar
     let Blur::Separable { terms, .. } = blur else {
         return None;
     };
-    let gpu = crate::gpu::get()?;
+    let gpu = crate::gpu::for_deconvolution()?;
     gpu.richardson_lucy(d, w, h, terms, p, damp, guards, cancel, progress).ok()
+}
+
+/// Se `gpu` fa qualche iterazione di Richardson–Lucy (PSF predefinita) su `plane` più in fretta
+/// della CPU (vedi [`crate::gpu::Gpu::speed`]).
+pub(crate) fn gpu_quicker(gpu: &crate::gpu::Gpu, plane: &[f32], w: usize, h: usize) -> bool {
+    let p = DeconvParams { iterations: 5, ..Default::default() };
+    let blur = Blur::separable(&p.kernel(1.0), w, h);
+    let Blur::Separable { terms, .. } = &blur else { return false };
+    let guards = Guards { stop: None, clamp: None };
+    let time = |f: &mut dyn FnMut() -> bool| -> Option<std::time::Duration> {
+        f().then_some(())?;
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f().then(|| t.elapsed())
+            })
+            .min()
+            .flatten()
+    };
+    let on_gpu = time(&mut || matches!(gpu.richardson_lucy(plane, w, h, terms, &p, 0.0, &guards, &|| false, &|_| {}), Ok(Some(_))));
+    let on_cpu = time(&mut || richardson_lucy(plane, &blur, w, h, &p, 0.0, &guards, &|| false, &|_| {}).is_some());
+    matches!((on_gpu, on_cpu), (Some(g), Some(c)) if g < c)
 }
 
 /// Blurring with the PSF (`convolve`) and with its mirror image (`correlate`).
@@ -334,6 +356,141 @@ impl Blur {
 
 #[allow(clippy::too_many_arguments)]
 fn richardson_lucy(d: &[f32], conv: &Blur, w: usize, h: usize, p: &DeconvParams, damp_threshold: f32, guards: &Guards, cancel: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Option<(Vec<f32>, u32)> {
+    match conv {
+        Blur::Separable { terms, .. } if terms.len() == 1 => richardson_lucy_fused(d, &terms[0], w, h, p, damp_threshold, guards, cancel, progress),
+        _ => richardson_lucy_generic(d, conv, w, h, p, damp_threshold, guards, cancel, progress),
+    }
+}
+
+/// [`richardson_lucy_generic`] per una PSF separabile di un solo termine (la gaussiana, il caso
+/// comune), con i passaggi elemento per elemento fusi nelle due convoluzioni: la stima
+/// estrapolata `y` è calcolata riga per riga mentre la si convolve, il rapporto dati/modello e
+/// la nuova stima (con anti-ringing, correzione per l'accelerazione e le somme per il passo
+/// successivo) mentre esce ogni riga delle colonne. Da ~22 a ~10 passaggi completi sui piani
+/// per iterazione, stessa aritmetica (solo le somme in f64 per il passo dell'accelerazione e per
+/// l'arresto automatico sono raccolte in un altro ordine).
+#[allow(clippy::too_many_arguments)]
+fn richardson_lucy_fused(d: &[f32], (rows, cols): &SeparableTerm, w: usize, h: usize, p: &DeconvParams, damp_threshold: f32, guards: &Guards, cancel: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Option<(Vec<f32>, u32)> {
+    let iterations = p.iterations.max(1);
+    let n = d.len();
+    let mut x: Vec<f32> = d.iter().map(|v| v.max(EPS)).collect();
+    let mut x_prev = x.clone();
+    let (mut y, mut ratio, mut tmp) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
+    let (mut g1, mut g2) = if p.accelerate { (vec![0.0f32; n], vec![0.0f32; n]) } else { (Vec::new(), Vec::new()) };
+    let mut corrections = 0;
+    let mut tv = (p.tv_lambda > 0.0).then(|| TvScratch::new(n));
+    // Σ g_new·g_old e Σ g_old² dell'ultima correzione, per il passo dell'iterazione dopo.
+    let mut sums = (0.0f64, 0.0f64);
+    let r = (cols.len() / 2) as isize;
+    // Una riga d'uscita delle colonne: Σ_k c_k · tmp[riflessa(y + k − r)], come `convolve_separable`.
+    let column_row = |tmp: &[f32], yy: usize, out: &mut [f32]| {
+        out.fill(0.0);
+        for (k, &c) in cols.iter().enumerate() {
+            let sy = crate::conv::reflect(yy as isize + k as isize - r, h);
+            out.iter_mut().zip(&tmp[sy * w..(sy + 1) * w]).for_each(|(o, &v)| *o += c * v);
+        }
+    };
+
+    for k in 0..iterations {
+        if cancel() {
+            return None;
+        }
+        let alpha = if p.accelerate && corrections >= 2 {
+            let (num, den) = sums;
+            if den > 0.0 { (num / den).clamp(0.0, 0.95) as f32 } else { 0.0 }
+        } else {
+            0.0
+        };
+        // y estrapolata e convoluta lungo le righe.
+        tmp.par_chunks_mut(w).zip(y.par_chunks_mut(w)).zip(x.par_chunks(w).zip(x_prev.par_chunks(w))).for_each(|((t, yr), (xr, xpr))| {
+            yr.iter_mut().zip(xr.iter().zip(xpr)).for_each(|(y, (&xc, &xp))| *y = (xc + alpha * (xc - xp)).max(EPS));
+            crate::conv::convolve_row(yr, t, rows, 1);
+        });
+        // Colonne: il modello, e da esso subito il rapporto (con le somme per l'arresto).
+        let check = guards.stop.filter(|_| k > 0);
+        let (sum, count) = ratio
+            .par_chunks_mut(w)
+            .enumerate()
+            .map(|(yy, out)| {
+                column_row(&tmp, yy, out);
+                let drow = &d[yy * w..(yy + 1) * w];
+                let mut part = (0.0f64, 0u64);
+                if let Some((signal, _)) = check {
+                    for (&m, &dv) in out.iter().zip(drow) {
+                        if dv > signal {
+                            part = (part.0 + ((dv - m) as f64).powi(2), part.1 + 1);
+                        }
+                    }
+                }
+                out.iter_mut().zip(drow).for_each(|(r, &dv)| {
+                    let m = r.max(EPS);
+                    *r = if damp_threshold > 0.0 { damped_ratio(dv, m, damp_threshold) } else { dv / m };
+                });
+                part
+            })
+            .reduce(|| (0.0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        if let Some((_, target)) = check
+            && count > 0
+            && sum / count as f64 <= target
+        {
+            progress(1.0);
+            return Some((x, k));
+        }
+        // Il rapporto lungo le righe (la PSF è simmetrica: correlare è convolvere).
+        tmp.par_chunks_mut(w).zip(ratio.par_chunks(w)).for_each(|(t, row)| crate::conv::convolve_row(row, t, rows, 1));
+        if let Some(tv) = &mut tv {
+            tv.divergence(&y, w, h);
+        }
+        // Colonne: la correzione, e da essa la nuova stima (dove era x_prev) e la differenza g.
+        let (tv_ref, clamp, accelerate) = (tv.as_ref(), guards.clamp.as_ref(), p.accelerate);
+        let g_old = &g1;
+        let mut g_rows: Vec<Option<&mut [f32]>> = if accelerate { g2.chunks_mut(w).map(Some).collect() } else { (0..h).map(|_| None).collect() };
+        sums = x_prev
+            .par_chunks_mut(w)
+            .zip(g_rows.par_iter_mut())
+            .enumerate()
+            .map_init(
+                || vec![0.0f32; w],
+                |correction, (yy, (new_row, g_row))| {
+                    column_row(&tmp, yy, correction);
+                    let base = yy * w;
+                    for (xx, (new, &c)) in new_row.iter_mut().zip(correction.iter()).enumerate() {
+                        let i = base + xx;
+                        let denom = tv_ref.map_or(1.0, |tv| (1.0 - p.tv_lambda * tv.div[i]).max(0.2));
+                        let mut v = (y[i] * c / denom).max(EPS);
+                        if let Some(cl) = clamp {
+                            let kw = cl.weight[i];
+                            if kw > 0.0 {
+                                v += kw * (v.clamp(cl.lo[i], cl.hi[i]) - v);
+                            }
+                        }
+                        *new = v;
+                    }
+                    let mut part = (0.0f64, 0.0f64);
+                    if let Some(g_row) = g_row {
+                        for (xx, (g, &nv)) in g_row.iter_mut().zip(new_row.iter()).enumerate() {
+                            let (i, old) = (base + xx, g_old[base + xx]);
+                            *g = nv - y[i];
+                            part = (part.0 + (*g * old) as f64, part.1 + (old * old) as f64);
+                        }
+                    }
+                    part
+                },
+            )
+            .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        drop(g_rows);
+        if accelerate {
+            std::mem::swap(&mut g1, &mut g2);
+            corrections += 1;
+        }
+        std::mem::swap(&mut x, &mut x_prev);
+        progress((k + 1) as f32 / iterations as f32);
+    }
+    Some((x, iterations))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn richardson_lucy_generic(d: &[f32], conv: &Blur, w: usize, h: usize, p: &DeconvParams, damp_threshold: f32, guards: &Guards, cancel: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Option<(Vec<f32>, u32)> {
     let iterations = p.iterations.max(1);
     let n = d.len();
     // Every buffer is allocated once: at 12 MP each is ~50 MB, and fresh memory is slow.
@@ -452,4 +609,78 @@ fn wiener(d: &[f32], conv: &FftConvolver, k: f32) -> Vec<f32> {
     let mut spec = conv.forward(d);
     spec.par_iter_mut().zip(conv.otf()).for_each(|(s, h)| *s = *s * h.conj() / (h.norm_sqr() + k));
     conv.inverse(spec).into_iter().map(|v| v.max(0.0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La versione fusa dà la stessa stima di quella generica, con ogni opzione.
+    #[test]
+    fn fused_richardson_lucy_matches_generic() {
+        let (w, h) = (230, 170);
+        let plane: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 - 115.0, (i / w) as f32 - 85.0);
+                let disc = if x * x + y * y < 60.0 * 60.0 { 0.6 + 0.1 * (y * 0.3).sin() } else { 0.02 };
+                disc + 0.003 * (((i * 2654435761usize) % 1000) as f32 / 1000.0 - 0.5)
+            })
+            .collect();
+        let base = DeconvParams { iterations: 12, ..Default::default() };
+        let variants = [
+            base.clone(),
+            DeconvParams { accelerate: false, ..base.clone() },
+            DeconvParams { tv_lambda: 0.002, ..base.clone() },
+            DeconvParams { damping: 1.0, auto_stop: true, iterations: 40, ..base.clone() },
+            DeconvParams { deringing: 0.8, ..base.clone() },
+        ];
+        for p in variants {
+            let kernel = p.kernel(1.0);
+            let blur = Blur::separable(&kernel, w, h);
+            let noise = estimate_noise(&plane, w, h);
+            let padded = Padded::new(&plane, w, h, 0);
+            let guards = Guards {
+                stop: p.auto_stop.then(|| (signal_level(&plane), (noise as f64).powi(2))),
+                clamp: (p.deringing > 0.0).then(|| anti_ringing(&plane, w, h, &padded, &plane, &p, &kernel, None)),
+            };
+            let damp = p.damping * noise;
+            let (a, ka) = richardson_lucy(&plane, &blur, w, h, &p, damp, &guards, &|| false, &|_| {}).unwrap();
+            let (b, kb) = richardson_lucy_generic(&plane, &blur, w, h, &p, damp, &guards, &|| false, &|_| {}).unwrap();
+            assert_eq!(ka, kb, "{p:?}");
+            let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(diff < 1e-5, "{p:?}: {diff}");
+        }
+        // Arresto automatico a metà strada (sul disco sfocato dalla stessa PSF, che RL può
+        // davvero ricostruire): stessa iterazione, stessa stima.
+        let p = DeconvParams { iterations: 60, ..base };
+        let blur = Blur::separable(&p.kernel(1.0), w, h);
+        let (mut blurred, mut scratch) = (vec![0.0f32; w * h], vec![0.0f32; w * h]);
+        blur.convolve_into(&plane, &mut blurred, &mut scratch);
+        let mut stopped = 0;
+        for target in [1e-5, 3e-6, 1e-6, 3e-7] {
+            let guards = Guards { stop: Some((signal_level(&blurred), target)), clamp: None };
+            let (a, ka) = richardson_lucy(&blurred, &blur, w, h, &p, 0.0, &guards, &|| false, &|_| {}).unwrap();
+            let (b, kb) = richardson_lucy_generic(&blurred, &blur, w, h, &p, 0.0, &guards, &|| false, &|_| {}).unwrap();
+            assert_eq!((ka, &a), (kb, &b));
+            stopped += (ka > 1 && ka < 60) as usize;
+        }
+        assert!(stopped > 0, "nessun arresto a metà: rivedere i bersagli della prova");
+    }
+
+    /// Richardson–Lucy dà lo stesso piano sulla GPU e sulla CPU (a meno di arrotondamenti):
+    /// scegliere il più rapido ([`gpu_quicker`]) non cambia il risultato.
+    #[test]
+    fn gpu_richardson_lucy_matches_cpu() {
+        let Some(gpu) = crate::gpu::probe() else { return };
+        let side = 256;
+        let plane: Vec<f32> = (0..side * side).map(|i| 0.3 + 0.2 * ((i % side) as f32 * 0.2).sin() * ((i / side) as f32 * 0.15).cos()).collect();
+        let p = DeconvParams { iterations: 10, ..Default::default() };
+        let blur = Blur::separable(&p.kernel(1.0), side, side);
+        let Blur::Separable { terms, .. } = &blur else { unreachable!() };
+        let guards = Guards { stop: None, clamp: None };
+        let (g, _) = gpu.richardson_lucy(&plane, side, side, terms, &p, 0.0, &guards, &|| false, &|_| {}).unwrap().unwrap();
+        let (c, _) = richardson_lucy(&plane, &blur, side, side, &p, 0.0, &guards, &|| false, &|_| {}).unwrap();
+        let diff = g.iter().zip(&c).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-4, "{diff}");
+    }
 }

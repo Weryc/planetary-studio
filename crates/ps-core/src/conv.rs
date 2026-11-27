@@ -47,7 +47,7 @@ pub fn convolve_rows_then_cols(src: &[f32], dst: &mut [f32], tmp: &mut [f32], w:
     });
 }
 
-fn convolve_row(row: &[f32], out: &mut [f32], kernel: &[f32], step: usize) {
+pub(crate) fn convolve_row(row: &[f32], out: &mut [f32], kernel: &[f32], step: usize) {
     let w = row.len() as isize;
     let r = (kernel.len() / 2) as isize;
     out.fill(0.0);

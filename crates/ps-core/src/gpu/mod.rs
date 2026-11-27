@@ -4,12 +4,16 @@
 //! local minimum/maximum. Always optional: without a usable GPU, for small images, or if
 //! anything fails, the CPU path runs instead and gives the same result.
 //!
-//! The device is created once, lazily, apart from the one drawing the interface.
+//! The device is created once, lazily, apart from the one drawing the interface. Subito dopo
+//! ogni tipo di lavoro è cronometrato una volta sulla GPU e sulla CPU ([`Speed`]): su un
+//! processore veloce (Apple M con molti core) la CPU spesso vince, e per quel lavoro la GPU
+//! resta inutilizzata.
 
 mod ops;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
 /// Threads per workgroup of the element-wise kernels.
@@ -35,9 +39,14 @@ pub fn get() -> Option<&'static Gpu> {
     probe()
 }
 
-/// Look for the GPU (once), whether or not it is allowed.
+/// Cerca la GPU (una volta), permessa o no, e la cronometra contro la CPU ([`Gpu::speed`]):
+/// da chiamare su un thread in background, richiede un momento.
 pub fn probe() -> Option<&'static Gpu> {
-    GPU.get_or_init(|| if std::env::var_os("PS_NO_GPU").is_some() { None } else { Gpu::new() }).as_ref()
+    let gpu = GPU.get_or_init(|| if std::env::var_os("PS_NO_GPU").is_some() { None } else { Gpu::new() }).as_ref();
+    if let Some(g) = gpu {
+        g.speed();
+    }
+    gpu
 }
 
 /// Below this many pixels the CPU is quicker than a round trip to the GPU.
@@ -56,7 +65,77 @@ pub enum Work {
 
 /// The GPU, if allowed and available, for a `w`×`h` plane worth sending there.
 pub fn for_plane(w: usize, h: usize, work: Work) -> Option<&'static Gpu> {
-    get().filter(|g| w * h >= MIN_PIXELS && g.fits(w, h) && (work == Work::Heavy || g.shared_memory))
+    get().filter(|g| {
+        w * h >= MIN_PIXELS
+            && g.fits(w, h)
+            && match work {
+                Work::Heavy => g.speed().heavy,
+                Work::Light => g.shared_memory && g.speed().light,
+            }
+    })
+}
+
+/// La GPU per Richardson–Lucy, se permessa, disponibile e lì più veloce della CPU.
+pub fn for_deconvolution() -> Option<&'static Gpu> {
+    get().filter(|g| g.speed().deconv)
+}
+
+/// Quali tipi di lavoro la GPU fa più in fretta della CPU su questo computer, cronometrati una
+/// volta su piani sintetici (vedi [`Gpu::speed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Speed {
+    /// Sfocature, scale starlet ([`Work::Light`]).
+    pub light: bool,
+    /// Il filtro bilaterale ([`Work::Heavy`]).
+    pub heavy: bool,
+    /// Richardson–Lucy.
+    pub deconv: bool,
+}
+
+impl Speed {
+    /// Se la GPU serve almeno a qualcosa.
+    pub fn any(self) -> bool {
+        self.light || self.heavy || self.deconv
+    }
+}
+
+/// La più rapida di alcune esecuzioni di `f` (dopo una di riscaldamento).
+fn best_of(f: &mut dyn FnMut()) -> Duration {
+    f();
+    (0..3)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// Quello che calcola [`Gpu::starlet`] con i dettagli, sulla CPU (come [`crate::wavelet::decompose`]).
+fn starlet_cpu(plane: &[f32], w: usize, h: usize, taps: &[f32], steps: &[usize]) -> (Vec<Vec<f32>>, Vec<f32>) {
+    let (mut current, mut next, mut tmp) = (plane.to_vec(), vec![0.0f32; plane.len()], vec![0.0f32; plane.len()]);
+    let mut layers = Vec::with_capacity(steps.len());
+    for &step in steps {
+        crate::conv::convolve_separable(&current, &mut next, &mut tmp, w, h, taps, step);
+        layers.push(current.iter().zip(&next).map(|(c, s)| c - s).collect::<Vec<f32>>());
+        std::mem::swap(&mut current, &mut next);
+    }
+    (layers, current)
+}
+
+/// Un piano sintetico liscio con un po' di rumore, per cronometrare.
+fn calibration_plane(side: usize) -> Vec<f32> {
+    let mut s = 0x9e37_79b9u32;
+    (0..side * side)
+        .map(|i| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let (x, y) = ((i % side) as f32, (i / side) as f32);
+            0.4 + 0.3 * (x * 0.05).sin() * (y * 0.03).cos() + (s as f32 / u32::MAX as f32 - 0.5) * 0.02
+        })
+        .collect()
 }
 
 /// What was found, without waiting: `None` while still looking, `Some(None)` if there is no
@@ -76,6 +155,7 @@ pub struct Gpu {
     layout: wgpu::BindGroupLayout,
     kernels: Kernels,
     ops: ops::Ops,
+    speed: OnceLock<Speed>,
 }
 
 struct Kernels {
@@ -166,7 +246,43 @@ impl Gpu {
         let max_buffer = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let ops = ops::Ops::new(&device);
         let shared_memory = info.device_type == wgpu::DeviceType::IntegratedGpu;
-        Some(Self { device, queue, name, shared_memory, max_buffer, layout, kernels, ops })
+        Some(Self { device, queue, name, shared_memory, max_buffer, layout, kernels, ops, speed: OnceLock::new() })
+    }
+
+    /// Quello che la GPU fa più in fretta della CPU qui, cronometrato la prima volta che lo si
+    /// chiede (piano 1024² per il lavoro leggero e Richardson–Lucy, 512² per il bilaterale:
+    /// ~0,2 s compresa l'apertura su Apple M6). Una GPU che fallisce una prova non è usata per
+    /// quel lavoro.
+    pub fn speed(&self) -> Speed {
+        *self.speed.get_or_init(|| {
+            let start = Instant::now();
+            let quicker = |gpu: &mut dyn FnMut() -> bool, cpu: &mut dyn FnMut()| {
+                if !gpu() {
+                    return false;
+                }
+                best_of(&mut || {
+                    gpu();
+                }) < best_of(cpu)
+            };
+            let side = 1024;
+            let plane = calibration_plane(side);
+            let taps = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+            let steps = [1, 2, 4, 8];
+            let light = self.shared_memory
+                && quicker(
+                    &mut || self.box_blur3(&plane, side, side, 3).is_ok() && self.starlet(&plane, side, side, &taps, &steps, true).is_ok(),
+                    &mut || {
+                        drop(crate::mask::box_blur3(&plane, side, side, 3));
+                        drop(starlet_cpu(&plane, side, side, &taps, &steps));
+                    },
+                );
+            let small = calibration_plane(512);
+            let heavy = quicker(&mut || self.bilateral(&small, 512, 512, 2.0, 0.05).is_ok(), &mut || drop(crate::enhance::bilateral_cpu(&small, 512, 512, 2.0, 0.05)));
+            let deconv = crate::deconv::gpu_quicker(self, &plane, side, side);
+            let speed = Speed { light, heavy, deconv };
+            crate::log::info("gpu", &format!("{}: più veloce del processore per operazioni leggere {light}, filtro bilaterale {heavy}, deconvoluzione {deconv} (misurato in {:.0} ms)", self.name, start.elapsed().as_secs_f64() * 1000.0));
+            speed
+        })
     }
 
     /// Whether a `w`×`h` plane fits in one GPU buffer.
@@ -376,4 +492,33 @@ fn read_back(dev: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<f32>, Stri
     drop(view);
     buffer.unmap();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    /// Qualunque percorso scelga [`Gpu::speed`], il risultato è lo stesso a meno di arrotondamenti.
+    #[test]
+    fn gpu_matches_cpu() {
+        let Some(gpu) = probe() else { return };
+        let side = 512;
+        let plane = calibration_plane(side);
+        let taps = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+        let steps = [1, 2, 4, 8];
+        assert!(max_diff(&gpu.box_blur3(&plane, side, side, 3).unwrap(), &crate::mask::box_blur3(&plane, side, side, 3)) < 1e-5);
+        let (gl, gr) = gpu.starlet(&plane, side, side, &taps, &steps, true).unwrap();
+        let (cl, cr) = starlet_cpu(&plane, side, side, &taps, &steps);
+        assert!(max_diff(&gr, &cr) < 1e-5);
+        gl.iter().zip(&cl).for_each(|(g, c)| assert!(max_diff(g, c) < 1e-5));
+        let (glo, ghi) = gpu.min_max(&plane, side, side, 4).unwrap();
+        let (clo, chi) = crate::dering::min_max_cpu(&plane, side, side, 4);
+        assert!(max_diff(&glo, &clo) == 0.0 && max_diff(&ghi, &chi) == 0.0);
+        assert!(max_diff(&gpu.bilateral(&plane, side, side, 2.0, 0.05).unwrap(), &crate::enhance::bilateral_cpu(&plane, side, side, 2.0, 0.05)) < 1e-4);
+    }
 }

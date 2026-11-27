@@ -1997,6 +1997,7 @@ version = "1.0.0"
 dependencies = [
  "image",
  "ps-core",
+ "rayon",
  "thiserror 2.0.21",
 ]
 

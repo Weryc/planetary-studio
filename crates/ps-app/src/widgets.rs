@@ -304,6 +304,48 @@ fn normalised(series: &[&Vec<f32>]) -> Vec<Vec<f32>> {
 impl Histogram {
     pub fn compute(img: &ps_core::Image) -> Self {
         // A strided sample keeps this under a few ms even on 50 MP images.
+        let n = img.width() * img.height();
+        let stride = n.div_ceil(1 << 20).max(1);
+        let bin = |v: f32| (v.clamp(0.0, 1.0) * (BINS - 1) as f32) as usize;
+        // Conteggi interi in parallelo: con al più 2^20 campioni sono esatti anche in f32,
+        // quindi uguali a quelli contati in serie.
+        let count = |value: &(dyn Fn(usize) -> f32 + Sync)| -> Vec<f32> {
+            use rayon::prelude::*;
+            (0..n.div_ceil(stride))
+                .into_par_iter()
+                .fold(
+                    || vec![0u32; BINS],
+                    |mut bins, j| {
+                        bins[bin(value(j * stride))] += 1;
+                        bins
+                    },
+                )
+                .reduce(
+                    || vec![0u32; BINS],
+                    |mut a, b| {
+                        a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
+                        a
+                    },
+                )
+                .into_iter()
+                .map(|c| c as f32)
+                .collect()
+        };
+        let counts: Vec<Vec<f32>> = img.channels().iter().map(|plane| count(&|i| plane[i])).collect();
+        let luma = match img.channels() {
+            [r, g, b] => count(&|i| ps_core::color::luma([r[i], g[i], b[i]])),
+            _ => counts[0].clone(),
+        };
+        Self::from_counts(counts, luma)
+    }
+
+    /// Se i conteggi sono quelli del conteggio seriale di prima (test di confronto).
+    #[cfg(test)]
+    pub fn same_as_serial(&self, img: &ps_core::Image) -> bool {
+        let t = std::time::Instant::now();
+        let fresh = Self::compute(img);
+        let fast = t.elapsed();
+        let t = std::time::Instant::now();
         let stride = (img.width() * img.height()).div_ceil(1 << 20).max(1);
         let bin = |v: f32| (v.clamp(0.0, 1.0) * (BINS - 1) as f32) as usize;
         let counts: Vec<Vec<f32>> = img
@@ -326,7 +368,8 @@ impl Histogram {
             }
             _ => luma.clone_from(&counts[0]),
         }
-        Self::from_counts(counts, luma)
+        eprintln!("Histogram::compute {}×{}: {fast:?} (prima {:?})", img.width(), img.height(), t.elapsed());
+        fresh.counts == counts && fresh.luma == luma && self.counts == counts && self.luma == luma
     }
 
     fn from_counts(counts: Vec<Vec<f32>>, luma: Vec<f32>) -> Self {

@@ -39,23 +39,38 @@ fn from_dynamic(img: DynamicImage) -> Image {
     let color = img.color();
     let bit_depth = (color.bits_per_pixel() / color.channel_count() as u16) as u8;
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let planes = if color.has_color() {
-        let rgb = img.into_rgb32f();
-        let mut planes: Vec<Vec<f32>> = (0..3).map(|_| Vec::with_capacity(w * h)).collect();
-        for px in rgb.pixels() {
-            for (plane, &v) in planes.iter_mut().zip(px.0.iter()) {
-                plane.push(v);
-            }
-        }
-        planes
-    } else {
-        vec![img.to_luma32f().into_raw()]
+    let planes = match direct_planes(&img) {
+        Some(planes) => planes,
+        None if color.has_color() => planes_of(img.into_rgb32f().as_raw(), 3, |v| v),
+        None => vec![img.to_luma32f().into_raw()],
     };
     // Un TIFF in virgola mobile può avere NaN (che avvelenerebbero ogni passo in frequenza) o
     // valori fuori da 0‥1 (alcuni programmi salvano 0‥65535): trattato come un FITS a 32 bit.
     // I formati interi sono già in 0‥1.
     let planes = if bit_depth == 32 { ps_core::fits::normalise_float_planes(planes) } else { planes };
     Image::new(w, h, planes, bit_depth)
+}
+
+/// I casi interi comuni (RGB e grigio a 8 e 16 bit) direttamente dai campioni e in parallelo,
+/// con la conversione del crate `image` ((v / MAX).clamp(0, 1)): stesso risultato di
+/// `into_rgb32f` / `to_luma32f`, che convertono e poi vanno separati in piani su un solo thread.
+fn direct_planes(img: &DynamicImage) -> Option<Vec<Vec<f32>>> {
+    let unit16 = |v: u16| (v as f32 / u16::MAX as f32).clamp(0.0, 1.0);
+    let unit8 = |v: u8| (v as f32 / u8::MAX as f32).clamp(0.0, 1.0);
+    match img {
+        DynamicImage::ImageRgb16(b) => Some(planes_of(b.as_raw(), 3, unit16)),
+        DynamicImage::ImageRgb8(b) => Some(planes_of(b.as_raw(), 3, unit8)),
+        DynamicImage::ImageLuma16(b) => Some(planes_of(b.as_raw(), 1, unit16)),
+        DynamicImage::ImageLuma8(b) => Some(planes_of(b.as_raw(), 1, unit8)),
+        _ => None,
+    }
+}
+
+/// I `channels` piani di campioni interleaved `raw`, ciascuno convertito con `unit`.
+fn planes_of<T: Copy + Sync>(raw: &[T], channels: usize, unit: impl Fn(T) -> f32 + Sync) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
+    let n = raw.len() / channels;
+    (0..channels).map(|k| (0..n).into_par_iter().map(|i| unit(raw[i * channels + k])).collect()).collect()
 }
 
 /// Save according to the file extension. PNG and TIFF are written at 16 bit, JPEG at 8 bit.
@@ -131,5 +146,50 @@ mod tests {
         assert_eq!(img.channels()[0][0], 0.0);
         assert_eq!(img.channels()[0][1], 1.0);
         assert!((img.channels()[0][2] - 0.5).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod tests_conversione {
+    use super::*;
+
+    /// La conversione di prima, sempre attraverso il crate `image`.
+    fn old_from_dynamic(img: DynamicImage) -> Image {
+        let color = img.color();
+        let bit_depth = (color.bits_per_pixel() / color.channel_count() as u16) as u8;
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        if color.has_color() {
+            let rgb = img.into_rgb32f();
+            let mut planes: Vec<Vec<f32>> = (0..3).map(|_| Vec::with_capacity(w * h)).collect();
+            for px in rgb.pixels() {
+                for (plane, &v) in planes.iter_mut().zip(px.0.iter()) {
+                    plane.push(v);
+                }
+            }
+            Image::new(w, h, planes, bit_depth)
+        } else {
+            Image::new(w, h, vec![img.to_luma32f().into_raw()], bit_depth)
+        }
+    }
+
+    #[test]
+    fn direct_conversion_matches_image_crate() {
+        let (w, h) = (37u32, 23u32);
+        let n = (w * h) as usize;
+        let s16: Vec<u16> = (0..3 * n).map(|i| (i * 2654435761usize % 65536) as u16).collect();
+        let s8: Vec<u8> = s16.iter().map(|v| (v >> 8) as u8).collect();
+        let cases = [
+            DynamicImage::ImageRgb16(ImageBuffer::from_raw(w, h, s16.clone()).unwrap()),
+            DynamicImage::ImageRgb8(ImageBuffer::from_raw(w, h, s8.clone()).unwrap()),
+            DynamicImage::ImageLuma16(ImageBuffer::from_raw(w, h, s16[..n].to_vec()).unwrap()),
+            DynamicImage::ImageLuma8(ImageBuffer::from_raw(w, h, s8[..n].to_vec()).unwrap()),
+            DynamicImage::ImageRgba16(ImageBuffer::from_raw(w, h, s16.iter().chain(&s16[..n]).copied().collect()).unwrap()),
+            DynamicImage::ImageRgb32F(ImageBuffer::from_raw(w, h, s16.iter().map(|&v| v as f32 / 65535.0).collect()).unwrap()),
+        ];
+        for img in cases {
+            let (new, old) = (from_dynamic(img.clone()), old_from_dynamic(img));
+            assert_eq!((new.width(), new.height(), new.source_bit_depth), (old.width(), old.height(), old.source_bit_depth));
+            assert_eq!(new.channels(), old.channels());
+        }
     }
 }
