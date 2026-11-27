@@ -535,8 +535,7 @@ pub fn decompose(plane: &[f32], w: usize, h: usize, params: &WaveletParams, canc
                     return None;
                 }
                 convolve_separable(&current, &mut next, &mut tmp, w, h, taps, *step);
-                let mut detail = vec![0.0f32; n];
-                detail.par_iter_mut().zip(current.par_iter().zip(&next)).for_each(|(d, (c, s))| *d = c - s);
+                let detail: Vec<f32> = current.par_iter().zip(&next).map(|(c, s)| c - s).collect();
                 layers.push(detail);
                 std::mem::swap(&mut current, &mut next);
             }
@@ -609,19 +608,19 @@ fn sky_excess(planes: &[Vec<f32>], residual: &[f32], white: &[f32], has_grain: b
     // "Far from the subject": dark even after blurring to about four layers' scale.
     let k = planes.len().min(4 + has_grain as usize);
     let far = |i: usize| residual[i] + planes[k..].iter().map(|p| p[i]).sum::<f32>();
-    let mut sample: Vec<f32> = (0..n).step_by(stride).map(far).collect();
+    // Campione e selezioni in parallelo, con gli stessi valori dell'ordine seriale.
+    let sample: Vec<f32> = (0..n.div_ceil(stride)).into_par_iter().map(|j| far(j * stride)).collect();
     if sample.len() < 100 {
         return None;
     }
     let len = sample.len();
-    let sky = *sample.select_nth_unstable_by(len / 5, f32::total_cmp).1;
-    let bright = *sample.select_nth_unstable_by(len * 99 / 100, f32::total_cmp).1;
+    let (sky, bright) = rayon::join(|| crate::stats::kth(&sample, len / 5), || crate::stats::kth(&sample, len * 99 / 100));
     let limit = sky + 0.02 * (bright - sky);
-    let picked: Vec<usize> = (0..n).step_by(stride).filter(|&i| far(i) < limit).collect();
+    let picked: Vec<usize> = (0..len).into_par_iter().filter(|&j| sample[j] < limit).map(|j| j * stride).collect();
     if picked.len() < 2000 {
         return None;
     }
-    let sigma = |m: usize| mad_sigma(&picked.iter().map(|&i| planes[m][i]).collect::<Vec<_>>());
+    let sigma = |m: usize| mad_sigma(&picked.par_iter().map(|&i| planes[m][i]).collect::<Vec<_>>());
     let reference = sigma(0);
     // A clipped sky has (almost) no noise left, or only quantisation steps.
     if reference < 3e-5 || reference < 0.02 * white[0] {
@@ -695,13 +694,11 @@ pub fn recompose(d: &Decomposition, params: &WaveletParams) -> Vec<f32> {
 fn mad_sigma(values: &[f32]) -> f32 {
     // A strided sample of ≤ 1 M values is plenty for a median and keeps 50 MP images fast.
     let stride = values.len().div_ceil(1 << 20).max(1);
-    let mut abs: Vec<f32> = values.iter().step_by(stride).map(|v| v.abs()).collect();
+    let abs: Vec<f32> = (0..values.len().div_ceil(stride)).into_par_iter().map(|j| values[j * stride].abs()).collect();
     if abs.is_empty() {
         return 0.0;
     }
-    let mid = abs.len() / 2;
-    let (_, median, _) = abs.select_nth_unstable_by(mid, f32::total_cmp);
-    *median / 0.6745
+    crate::stats::kth(&abs, abs.len() / 2) / 0.6745
 }
 
 /// [`mad_sigma`] of the finest layer `layer`, over the pixels of `plane` that carry signal.
@@ -714,21 +711,19 @@ fn mad_sigma(values: &[f32]) -> f32 {
 fn signal_mad_sigma(layer: &[f32], plane: &[f32]) -> f32 {
     let stride = plane.len().div_ceil(1 << 20).max(1);
     let smooth = |i: usize| plane[i] - layer[i];
-    let mut sample: Vec<f32> = (0..plane.len()).step_by(stride).map(smooth).collect();
+    let sample: Vec<f32> = (0..plane.len().div_ceil(stride)).into_par_iter().map(|j| smooth(j * stride)).collect();
     if sample.len() < 100 {
         return mad_sigma(layer);
     }
     let n = sample.len();
-    let sky = *sample.select_nth_unstable_by(n / 5, f32::total_cmp).1;
-    let bright = *sample.select_nth_unstable_by(n * 99 / 100, f32::total_cmp).1;
+    let (sky, bright) = rayon::join(|| crate::stats::kth(&sample, n / 5), || crate::stats::kth(&sample, n * 99 / 100));
     let threshold = sky + 0.1 * (bright - sky);
-    let mut abs: Vec<f32> = (0..plane.len()).step_by(stride).filter(|&i| smooth(i) > threshold).map(|i| layer[i].abs()).collect();
+    let abs: Vec<f32> = (0..n).into_par_iter().filter(|&j| sample[j] > threshold).map(|j| layer[j * stride].abs()).collect();
     // Too little signal to measure on (or nothing but sky): use everything.
     if abs.len() < 1000.max(n / 50) {
         return mad_sigma(layer);
     }
-    let mid = abs.len() / 2;
-    *abs.select_nth_unstable_by(mid, f32::total_cmp).1 / 0.6745
+    crate::stats::kth(&abs, abs.len() / 2) / 0.6745
 }
 
 /// Noise σ of a plane, estimated from the finest B3 starlet layer.
@@ -781,4 +776,93 @@ pub(crate) fn white_noise(n: usize) -> Vec<f32> {
             ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Le versioni seriali di prima, per confronto.
+    fn mad_sigma_serial(values: &[f32]) -> f32 {
+        let stride = values.len().div_ceil(1 << 20).max(1);
+        let mut abs: Vec<f32> = values.iter().step_by(stride).map(|v| v.abs()).collect();
+        let mid = abs.len() / 2;
+        *abs.select_nth_unstable_by(mid, f32::total_cmp).1 / 0.6745
+    }
+
+    fn signal_mad_sigma_serial(layer: &[f32], plane: &[f32]) -> f32 {
+        let stride = plane.len().div_ceil(1 << 20).max(1);
+        let smooth = |i: usize| plane[i] - layer[i];
+        let mut sample: Vec<f32> = (0..plane.len()).step_by(stride).map(smooth).collect();
+        let n = sample.len();
+        let sky = *sample.select_nth_unstable_by(n / 5, f32::total_cmp).1;
+        let bright = *sample.select_nth_unstable_by(n * 99 / 100, f32::total_cmp).1;
+        let threshold = sky + 0.1 * (bright - sky);
+        let mut abs: Vec<f32> = (0..plane.len()).step_by(stride).filter(|&i| smooth(i) > threshold).map(|i| layer[i].abs()).collect();
+        if abs.len() < 1000.max(n / 50) {
+            return mad_sigma_serial(layer);
+        }
+        let mid = abs.len() / 2;
+        *abs.select_nth_unstable_by(mid, f32::total_cmp).1 / 0.6745
+    }
+
+    /// Un disco luminoso su cielo scuro, con rumore: abbastanza cielo per [`sky_excess`].
+    fn disc(side: usize) -> Vec<f32> {
+        let noise = white_noise(side * side);
+        let c = side as f32 / 2.0;
+        (0..side * side)
+            .map(|i| {
+                let (x, y) = ((i % side) as f32 - c, (i / side) as f32 - c);
+                let d = (x * x + y * y).sqrt() / (0.3 * side as f32);
+                (if d < 1.0 { 0.6 + 0.1 * (y * 0.2).sin() } else { 0.03 }) + 0.01 * noise[i]
+            })
+            .collect()
+    }
+
+    /// Le statistiche parallele danno gli stessi valori, bit per bit, di quelle seriali.
+    #[test]
+    fn parallel_noise_estimates_match_serial() {
+        // 2304² supera 4 M di pixel: il campione è preso con passo 2, come sulle immagini grandi.
+        let mut measured = 0;
+        for side in [300, 2304] {
+            let plane = disc(side);
+            let params = WaveletParams::default();
+            let d = decompose(&plane, side, side, &params, &|| false).unwrap();
+            let first = d.grain.as_ref().map_or(&d.layers[0], |g| &g.0);
+            assert_eq!(signal_mad_sigma(first, &plane).to_bits(), signal_mad_sigma_serial(first, &plane).to_bits());
+            assert_eq!(mad_sigma(&d.layers[1]).to_bits(), mad_sigma_serial(&d.layers[1]).to_bits());
+            // sky_excess: stessa misura, rifatta in serie.
+            let mut planes: Vec<Vec<f32>> = d.layers.clone();
+            if let Some((g, _)) = &d.grain {
+                planes.insert(0, g.clone());
+            }
+            let factors = noise_factors(&params);
+            let sigma0 = signal_mad_sigma(first, &plane) / factors[0];
+            let white: Vec<f32> = factors.iter().map(|f| sigma0 * f).collect();
+            let got = sky_excess(&planes, &d.residual, &white, d.grain.is_some());
+            let n = d.residual.len();
+            let stride = n.div_ceil(1 << 20).max(1);
+            let k = planes.len().min(4 + d.grain.is_some() as usize);
+            let far = |i: usize| d.residual[i] + planes[k..].iter().map(|p| p[i]).sum::<f32>();
+            let mut sample: Vec<f32> = (0..n).step_by(stride).map(far).collect();
+            let len = sample.len();
+            let sky = *sample.select_nth_unstable_by(len / 5, f32::total_cmp).1;
+            let bright = *sample.select_nth_unstable_by(len * 99 / 100, f32::total_cmp).1;
+            let limit = sky + 0.02 * (bright - sky);
+            let picked: Vec<usize> = (0..n).step_by(stride).filter(|&i| far(i) < limit).collect();
+            let sigma = |m: usize| mad_sigma_serial(&picked.iter().map(|&i| planes[m][i]).collect::<Vec<_>>());
+            if picked.len() >= 2000 {
+                let reference = sigma(0);
+                if reference >= 3e-5 && reference >= 0.02 * white[0] {
+                    let last = (planes.len() - 1).min(3);
+                    let want: Vec<f32> = (1..=last).map(|m| (sigma(m) / reference) / (white[m] / white[0])).collect();
+                    assert_eq!(got.expect("misurato").iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                    measured += 1;
+                    continue;
+                }
+            }
+            assert!(got.is_none());
+        }
+        assert_eq!(measured, 2, "il cielo dei dischi di prova dev'essere misurabile");
+    }
 }
