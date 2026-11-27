@@ -1,4 +1,4 @@
-//! Minimal FITS primary-HDU reader and 32-bit float writer: 2-D mono or 3-plane RGB cubes.
+//! Minimal FITS primary-HDU reader: 2-D mono or 3-plane RGB cubes (any BITPIX).
 //! Written in-house to avoid a C dependency (cfitsio) on Windows. Lives in the core because
 //! the external-tool bridge (BlurXTerminator) exchanges float FITS files.
 
@@ -32,9 +32,17 @@ pub fn read(bytes: &[u8], scaling: Scaling) -> Result<Image, String> {
         [w, h, 3] => (*w, *h, 3),
         other => return Err(format!("unsupported FITS axes {other:?}")),
     };
+    // Prima di tutto: con BITPIX 0 i campioni avrebbero 0 byte (e `chunks_exact(0)` va in panico).
+    if !matches!(h.bitpix, 8 | 16 | 32 | 64 | -32 | -64) {
+        return Err(format!("unsupported BITPIX {}", h.bitpix));
+    }
+    if width == 0 || height == 0 {
+        return Err(format!("FITS image is empty ({width}×{height})"));
+    }
     let bytes_per_sample = (h.bitpix.unsigned_abs() / 8) as usize;
-    let n = width * height * planes;
-    let data = bytes.get(h.data_offset..h.data_offset + n * bytes_per_sample).ok_or_else(|| "FITS data shorter than header declares".to_string())?;
+    // Dimensioni assurde nell'intestazione non devono traboccare (e poi far leggere fuori).
+    let end = width.checked_mul(height).and_then(|n| n.checked_mul(planes * bytes_per_sample)).and_then(|len| len.checked_add(h.data_offset));
+    let data = end.and_then(|end| bytes.get(h.data_offset..end)).ok_or_else(|| "FITS data shorter than header declares".to_string())?;
 
     let raw: Vec<f64> = data.chunks_exact(bytes_per_sample).map(|b| decode_be(h.bitpix, b)).collect::<Result<_, _>>()?;
     let physical: Vec<f32> = raw.iter().map(|&v| (h.bzero + h.bscale * v) as f32).collect();
@@ -57,6 +65,11 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
     let mut bscale = 1.0;
 
     for (i, card) in bytes.as_chunks::<CARD>().0.iter().enumerate() {
+        // Solo ASCII (lo standard lo impone): con UTF-8 multibyte i tagli per byte qui sotto
+        // potrebbero cadere a metà di un carattere.
+        if !card.is_ascii() {
+            return Err("non-ASCII FITS header".into());
+        }
         let text = std::str::from_utf8(card).map_err(|_| "non-ASCII FITS header".to_string())?;
         if i == 0 && !text.starts_with("SIMPLE") {
             return Err("missing SIMPLE card".into());
@@ -104,6 +117,20 @@ fn decode_be(bitpix: i32, b: &[u8]) -> Result<f64, String> {
         -64 => f64::from_be_bytes(b.try_into().unwrap()),
         other => return Err(format!("unsupported BITPIX {other}")),
     })
+}
+
+/// Campioni in virgola mobile (di qualunque formato) portati nel campo di lavoro come fa
+/// [`Scaling::Normalise`] per un FITS a 32 bit: quelli già in 0‥1 restano come sono, gli altri
+/// sono stirati fra minimo e massimo; i non finiti (NaN, ∞) diventano 0. Tutti i piani insieme,
+/// così i colori restano bilanciati.
+pub fn normalise_float_planes(planes: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    let len = planes.first().map_or(0, Vec::len);
+    let joined: Vec<f32> = planes.into_iter().flatten().collect();
+    let joined = normalise(joined, -32, 0.0, 1.0);
+    if len == 0 {
+        return vec![joined];
+    }
+    joined.chunks(len).map(<[f32]>::to_vec).collect()
 }
 
 /// Map physical values into [0, 1]. Unsigned-integer conventions map onto their full range

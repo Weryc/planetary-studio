@@ -39,7 +39,7 @@ fn from_dynamic(img: DynamicImage) -> Image {
     let color = img.color();
     let bit_depth = (color.bits_per_pixel() / color.channel_count() as u16) as u8;
     let (w, h) = (img.width() as usize, img.height() as usize);
-    if color.has_color() {
+    let planes = if color.has_color() {
         let rgb = img.into_rgb32f();
         let mut planes: Vec<Vec<f32>> = (0..3).map(|_| Vec::with_capacity(w * h)).collect();
         for px in rgb.pixels() {
@@ -47,11 +47,15 @@ fn from_dynamic(img: DynamicImage) -> Image {
                 plane.push(v);
             }
         }
-        Image::new(w, h, planes, bit_depth)
+        planes
     } else {
-        let luma = img.to_luma32f();
-        Image::new(w, h, vec![luma.into_raw()], bit_depth)
-    }
+        vec![img.to_luma32f().into_raw()]
+    };
+    // Un TIFF in virgola mobile può avere NaN (che avvelenerebbero ogni passo in frequenza) o
+    // valori fuori da 0‥1 (alcuni programmi salvano 0‥65535): trattato come un FITS a 32 bit.
+    // I formati interi sono già in 0‥1.
+    let planes = if bit_depth == 32 { ps_core::fits::normalise_float_planes(planes) } else { planes };
+    Image::new(w, h, planes, bit_depth)
 }
 
 /// Save according to the file extension. PNG and TIFF are written at 16 bit, JPEG at 8 bit.
@@ -86,4 +90,46 @@ pub fn save(path: &Path, img: &Image) -> Result<(), IoError> {
 
 fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ps_io_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn png_and_tiff_round_trip_at_16_bit() {
+        let img = Image::new(3, 2, vec![vec![0.0, 0.25, 0.5, 0.75, 1.0, 0.1], vec![1.0; 6], vec![0.3; 6]], 16);
+        for name in ["rt.png", "rt.tif"] {
+            let path = temp(name);
+            save(&path, &img).unwrap();
+            let back = load(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!((back.width(), back.height(), back.source_bit_depth), (3, 2, 16));
+            for (a, b) in img.channels().iter().flatten().zip(back.channels().iter().flatten()) {
+                assert!((a - b).abs() < 1.0 / 65535.0, "{name}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn float_tiff_is_sanitised_like_fits() {
+        // Un TIFF a 32 bit in virgola mobile con un NaN e valori 0‥65535.
+        let data = vec![f32::NAN, 0.0, 0.0, 65535.0, 65535.0, 65535.0, 32767.5, 0.0, 65535.0, 0.0, 0.0, 0.0];
+        let buffer = ImageBuffer::<Rgb<f32>, _>::from_raw(2, 2, data).unwrap();
+        let path = temp("float.tif");
+        DynamicImage::ImageRgb32F(buffer).save_with_format(&path, ImageFormat::Tiff).unwrap();
+        let img = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(img.source_bit_depth, 32);
+        assert!(img.channels().iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert_eq!(img.channels()[0][0], 0.0);
+        assert_eq!(img.channels()[0][1], 1.0);
+        assert!((img.channels()[0][2] - 0.5).abs() < 1e-6);
+    }
 }
