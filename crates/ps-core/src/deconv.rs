@@ -258,8 +258,30 @@ fn gpu_richardson_lucy(d: &[f32], blur: &Blur, w: usize, h: usize, p: &DeconvPar
     let Blur::Separable { terms, .. } = blur else {
         return None;
     };
-    let gpu = crate::gpu::get()?;
+    let gpu = crate::gpu::for_deconvolution()?;
     gpu.richardson_lucy(d, w, h, terms, p, damp, guards, cancel, progress).ok()
+}
+
+/// Whether `gpu` runs a few Richardson–Lucy iterations (default PSF) on `plane` quicker than
+/// the CPU (see [`crate::gpu::Gpu::speed`]).
+pub(crate) fn gpu_quicker(gpu: &crate::gpu::Gpu, plane: &[f32], w: usize, h: usize) -> bool {
+    let p = DeconvParams { iterations: 5, ..Default::default() };
+    let blur = Blur::separable(&p.kernel(1.0), w, h);
+    let Blur::Separable { terms, .. } = &blur else { return false };
+    let guards = Guards { stop: None, clamp: None };
+    let time = |f: &mut dyn FnMut() -> bool| -> Option<std::time::Duration> {
+        f().then_some(())?;
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f().then(|| t.elapsed())
+            })
+            .min()
+            .flatten()
+    };
+    let on_gpu = time(&mut || matches!(gpu.richardson_lucy(plane, w, h, terms, &p, 0.0, &guards, &|| false, &|_| {}), Ok(Some(_))));
+    let on_cpu = time(&mut || richardson_lucy(plane, &blur, w, h, &p, 0.0, &guards, &|| false, &|_| {}).is_some());
+    matches!((on_gpu, on_cpu), (Some(g), Some(c)) if g < c)
 }
 
 /// Blurring with the PSF (`convolve`) and with its mirror image (`correlate`).
@@ -452,4 +474,26 @@ fn wiener(d: &[f32], conv: &FftConvolver, k: f32) -> Vec<f32> {
     let mut spec = conv.forward(d);
     spec.par_iter_mut().zip(conv.otf()).for_each(|(s, h)| *s = *s * h.conj() / (h.norm_sqr() + k));
     conv.inverse(spec).into_iter().map(|v| v.max(0.0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Richardson–Lucy gives the same plane on the GPU and on the CPU (up to rounding), so
+    /// picking the quicker one ([`gpu_quicker`]) doesn't change the result.
+    #[test]
+    fn gpu_richardson_lucy_matches_cpu() {
+        let Some(gpu) = crate::gpu::probe() else { return };
+        let side = 256;
+        let plane: Vec<f32> = (0..side * side).map(|i| 0.3 + 0.2 * ((i % side) as f32 * 0.2).sin() * ((i / side) as f32 * 0.15).cos()).collect();
+        let p = DeconvParams { iterations: 10, ..Default::default() };
+        let blur = Blur::separable(&p.kernel(1.0), side, side);
+        let Blur::Separable { terms, .. } = &blur else { unreachable!() };
+        let guards = Guards { stop: None, clamp: None };
+        let (g, _) = gpu.richardson_lucy(&plane, side, side, terms, &p, 0.0, &guards, &|| false, &|_| {}).unwrap().unwrap();
+        let (c, _) = richardson_lucy(&plane, &blur, side, side, &p, 0.0, &guards, &|| false, &|_| {}).unwrap();
+        let diff = g.iter().zip(&c).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-4, "{diff}");
+    }
 }
