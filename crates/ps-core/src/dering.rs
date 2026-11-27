@@ -538,8 +538,9 @@ pub fn weight(image: &Image, p: &DeringParams) -> Vec<f32> {
         .collect()
 }
 
-/// Minimum and maximum over the (2r+1)² square around each pixel. Both passes combine whole
-/// shifted rows element by element (no transposes, vectorisable).
+/// Minimum and maximum over the (2r+1)² square around each pixel. Lungo le righe con
+/// [`row_extremes`] (costo indipendente da r); lungo le colonne combinando righe intere
+/// elemento per elemento (niente trasposizioni, vettorizzabile).
 pub(crate) fn min_max(plane: &[f32], w: usize, h: usize, r: usize) -> (Vec<f32>, Vec<f32>) {
     if let Some(out) = crate::gpu::for_plane(w, h, crate::gpu::Work::Light).and_then(|g| g.min_max(plane, w, h, r).ok()) {
         return out;
@@ -548,19 +549,11 @@ pub(crate) fn min_max(plane: &[f32], w: usize, h: usize, r: usize) -> (Vec<f32>,
 }
 
 pub(crate) fn min_max_cpu(plane: &[f32], w: usize, h: usize, r: usize) -> (Vec<f32>, Vec<f32>) {
-    let (mut row_min, mut row_max) = (plane.to_vec(), plane.to_vec());
-    row_min.par_chunks_mut(w).zip(row_max.par_chunks_mut(w)).zip(plane.par_chunks(w)).for_each(|((lo, hi), row)| {
-        for k in 1..=r.min(w - 1) {
-            for (x, &v) in row[..w - k].iter().enumerate() {
-                // row[x] seen from x + k, and row[x + k] seen from x.
-                let (a, b) = (x + k, x);
-                lo[a] = lo[a].min(v);
-                hi[a] = hi[a].max(v);
-                lo[b] = lo[b].min(row[x + k]);
-                hi[b] = hi[b].max(row[x + k]);
-            }
-        }
-    });
+    let (mut row_min, mut row_max) = (vec![0.0f32; w * h], vec![0.0f32; w * h]);
+    row_min.par_chunks_mut(w).zip(row_max.par_chunks_mut(w)).zip(plane.par_chunks(w)).for_each_init(
+        || RowScratch::new(w),
+        |scratch, ((lo, hi), row)| row_extremes(row, r, lo, hi, scratch),
+    );
     let (mut lo, mut hi) = (vec![0.0f32; w * h], vec![0.0f32; w * h]);
     lo.par_chunks_mut(w).zip(hi.par_chunks_mut(w)).enumerate().for_each(|(y, (lo, hi))| {
         let (y0, y1) = (y.saturating_sub(r), (y + r).min(h - 1));
@@ -573,3 +566,102 @@ pub(crate) fn min_max_cpu(plane: &[f32], w: usize, h: usize, r: usize) -> (Vec<f
     });
     (lo, hi)
 }
+
+/// Minimi e massimi parziali per [`row_extremes`], riusati da una riga all'altra.
+struct RowScratch {
+    prefix_min: Vec<f32>,
+    prefix_max: Vec<f32>,
+    suffix_min: Vec<f32>,
+    suffix_max: Vec<f32>,
+}
+
+impl RowScratch {
+    fn new(w: usize) -> Self {
+        Self { prefix_min: vec![0.0; w], prefix_max: vec![0.0; w], suffix_min: vec![0.0; w], suffix_max: vec![0.0; w] }
+    }
+}
+
+/// Minimo e massimo di `row` sulla finestra [x − r, x + r] (tagliata ai bordi della riga) di
+/// ogni x, con l'algoritmo di van Herk / Gil-Werman: la riga è divisa in blocchi lunghi quanto
+/// la finestra, di cui si tengono minimi e massimi progressivi da sinistra e da destra; ogni
+/// finestra copre al più due blocchi, quindi bastano due confronti per pixel, qualunque sia `r`.
+/// Il risultato è esatto (lo stesso del confronto con ogni vicino).
+fn row_extremes(row: &[f32], r: usize, lo: &mut [f32], hi: &mut [f32], s: &mut RowScratch) {
+    let w = row.len();
+    let block = 2 * r + 1;
+    for start in (0..w).step_by(block) {
+        let end = (start + block).min(w);
+        let (mut mn, mut mx) = (row[start], row[start]);
+        for i in start..end {
+            mn = mn.min(row[i]);
+            mx = mx.max(row[i]);
+            s.prefix_min[i] = mn;
+            s.prefix_max[i] = mx;
+        }
+        let (mut mn, mut mx) = (row[end - 1], row[end - 1]);
+        for i in (start..end).rev() {
+            mn = mn.min(row[i]);
+            mx = mx.max(row[i]);
+            s.suffix_min[i] = mn;
+            s.suffix_max[i] = mx;
+        }
+    }
+    for x in 0..w {
+        let (a, b) = (x.saturating_sub(r), (x + r).min(w - 1));
+        if a / block != b / block {
+            lo[x] = s.suffix_min[a].min(s.prefix_min[b]);
+            hi[x] = s.suffix_max[a].max(s.prefix_max[b]);
+        } else if a % block == 0 {
+            // Finestra tagliata a sinistra (o che copre la riga): dall'inizio del blocco a b.
+            lo[x] = s.prefix_min[b];
+            hi[x] = s.prefix_max[b];
+        } else {
+            // Tagliata a destra: b è la fine (della riga e) del blocco.
+            lo[x] = s.suffix_min[a];
+            hi[x] = s.suffix_max[a];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Il minimo e il massimo per confronto diretto con ogni vicino.
+    fn naive(plane: &[f32], w: usize, h: usize, r: usize) -> (Vec<f32>, Vec<f32>) {
+        let (mut lo, mut hi) = (vec![0.0; w * h], vec![0.0; w * h]);
+        for y in 0..h {
+            for x in 0..w {
+                let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+                for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                    for xx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                        mn = mn.min(plane[yy * w + xx]);
+                        mx = mx.max(plane[yy * w + xx]);
+                    }
+                }
+                lo[y * w + x] = mn;
+                hi[y * w + x] = mx;
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn min_max_matches_naive() {
+        let mut s = 5u32;
+        for (w, h) in [(1, 1), (1, 7), (7, 1), (13, 9), (40, 23)] {
+            let plane: Vec<f32> = (0..w * h)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s % 1000) as f32 / 7.0 - 50.0
+                })
+                .collect();
+            for r in [0, 1, 2, 3, 5, 6, 12, 30, 50] {
+                assert_eq!(min_max_cpu(&plane, w, h, r), naive(&plane, w, h, r), "{w}×{h}, r = {r}");
+            }
+        }
+    }
+}
+
