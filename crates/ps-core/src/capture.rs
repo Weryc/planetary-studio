@@ -89,9 +89,12 @@ impl Moment {
 
     /// The moment of a Julian date (Meeus, chapter 7).
     pub fn from_julian(jd: f64) -> Moment {
-        let jd = jd + 0.5;
-        let z = jd.floor();
-        let f = jd - z;
+        // Arrotondato al secondo prima di separare giorno e ora: arrotondando solo la frazione,
+        // un istante a meno di mezzo secondo dalla mezzanotte dava 24:00 → 00:00 dello stesso
+        // giorno, cioè un giorno indietro.
+        let total = ((jd + 0.5) * 86_400.0).round();
+        let z = (total / 86_400.0).floor();
+        let secs = total - z * 86_400.0;
         let a = if z < 2_299_161.0 {
             z
         } else {
@@ -105,7 +108,6 @@ impl Moment {
         let day = b - d - (30.6001 * e).floor();
         let month = if e < 14.0 { e - 1.0 } else { e - 13.0 };
         let year = if month > 2.0 { c - 4716.0 } else { c - 4715.0 };
-        let secs = (f * 86_400.0).round();
         Moment { year: year as i32, month: month as u32, day: day as u32, hour: (secs / 3600.0).floor() as u32 % 24, minute: ((secs / 60.0).floor() as u32) % 60, second: (secs % 60.0) as f32 }
     }
 
@@ -356,7 +358,10 @@ fn from_ser_header(h: &[u8]) -> Option<CaptureInfo> {
     };
     let mut info = CaptureInfo { camera: text(82..122), telescope: text(122..162), ..Default::default() };
     // .NET ticks (100 ns since 0001-01-01) in UT; a header written without a clock holds zero.
-    let ticks = u64::from_le_bytes(h[170..178].try_into().ok()?);
+    // I due bit alti sono il `DateTimeKind` di .NET quando lo scrittore salva `ToBinary()`:
+    // lasciati lì darebbero una data di migliaia di anni avanti (i tick fino al 9999 stanno in
+    // 62 bit).
+    let ticks = u64::from_le_bytes(h[170..178].try_into().ok()?) & 0x3FFF_FFFF_FFFF_FFFF;
     let unix = (ticks / 10_000_000) as i64 - 62_135_596_800;
     if unix > 631_152_000 {
         let jd = 2_440_587.5 + unix as f64 / 86_400.0;
@@ -477,7 +482,9 @@ fn log_time(get: &dyn Fn(&[&str]) -> Option<String>, pairs: &[(String, String)])
     let date = get(&["date", "data", "date (ut)", "date(ut)"])?;
     let format = get(&["date_format", "date format"]).unwrap_or_default().to_ascii_lowercase();
     let digits: String = date.chars().filter(|c| c.is_ascii_digit()).collect();
-    let (year, month, day) = if date.contains('-') && digits.len() == 8 && date.find('-') == Some(4) {
+    // Anno in testa con qualunque separatore (`2026-08-29`, `2026.08.29`, `2026/08/29`).
+    let year_first = date.trim().find(|c: char| !c.is_ascii_digit()) == Some(4);
+    let (year, month, day) = if year_first && digits.len() == 8 {
         (digits[0..4].parse().ok()?, digits[4..6].parse().ok()?, digits[6..8].parse().ok()?)
     } else if digits.len() == 6 {
         let (a, b, c): (u32, u32, u32) = (digits[0..2].parse().ok()?, digits[2..4].parse().ok()?, digits[4..6].parse().ok()?);
