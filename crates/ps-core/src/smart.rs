@@ -414,18 +414,29 @@ fn brightness_with(plane: &[f32], w: usize, h: usize, reference: f32) -> Vec<f32
 /// How much of a layer is real detail at each pixel (0‥1): its local energy against the noise
 /// expected there (`sigma` scaled by the brightness).
 fn layer_share(layer: &[f32], sigma: f32, brightness: &[f32], w: usize, h: usize, scale: f32) -> Vec<f32> {
+    let local = local_energy(layer, w, h, scale);
+    local.into_par_iter().zip(brightness).map(|(e, &b)| share_of(e, sigma * sigma * b)).collect()
+}
+
+/// [`layer_share`] applicata direttamente al livello (`layer *= share`), senza il piano
+/// intermedio delle quote né un secondo passaggio.
+fn keep_detail(layer: &mut [f32], sigma: f32, brightness: &[f32], w: usize, h: usize, scale: f32) {
+    let local = local_energy(layer, w, h, scale);
     let noise = sigma * sigma;
+    layer.par_iter_mut().zip(local).zip(brightness).for_each(|((v, e), &b)| *v *= share_of(e, noise * b));
+}
+
+/// L'energia del livello mediata attorno a ogni pixel, sulla sua scala.
+fn local_energy(layer: &[f32], w: usize, h: usize, scale: f32) -> Vec<f32> {
     let energy: Vec<f32> = layer.par_iter().map(|v| v * v).collect();
-    let local = crate::mask::gaussian_approx(&energy, w, h, (2.0 * scale).max(2.0));
-    local
-        .into_par_iter()
-        .zip(brightness)
-        .map(|(e, &b)| {
-            let n = noise * b;
-            let s = (e - n).max(0.0);
-            s / (s + n).max(1e-30)
-        })
-        .collect()
+    crate::mask::gaussian_approx(&energy, w, h, (2.0 * scale).max(2.0))
+}
+
+/// Quota di dettaglio vero con energia locale `e` e rumore atteso `n`.
+#[inline]
+fn share_of(e: f32, n: f32) -> f32 {
+    let s = (e - n).max(0.0);
+    s / (s + n).max(1e-30)
 }
 
 /// Where the limb protection acts (0‥1): the edges against the sky widened, inwards and
@@ -598,8 +609,7 @@ fn prepare_plane(plane: &[f32], before: Option<&[f32]>, w: usize, h: usize, p: &
             continue;
         }
         if let Some(light) = &light {
-            let share = layer_share(&layer, white_noise[j], light, w, h, transform.scale(j));
-            layer.par_iter_mut().zip(share).for_each(|(v, s)| *v *= s);
+            keep_detail(&mut layer, white_noise[j], light, w, h, transform.scale(j));
         }
         layers.push((j, layer));
     }
