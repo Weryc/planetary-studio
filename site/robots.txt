@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://weryc.github.io/planetary-studio/sitemap.xml

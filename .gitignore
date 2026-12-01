@@ -14,3 +14,4 @@
 /crates/ps-io/examples
 /crates/ps-core/examples
 **/*_tests.rs
+/_site/

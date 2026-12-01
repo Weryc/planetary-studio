@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Planetary Studio — elaborazione gratuita di immagini planetarie e lunari per Mac, Windows e Linux</title>
+<meta name="description" content="Programma gratuito per elaborare immagini già impilate di Giove, Saturno, Marte, Luna e Sole: wavelet, deconvoluzione, maschere a livelli, colore fotometrico, nitidezza e riduzione del rumore con reti neurali. macOS, Windows e Linux.">
+<link rel="canonical" href="https://weryc.github.io/planetary-studio/it/">
+<link rel="alternate" hreflang="en" href="https://weryc.github.io/planetary-studio/">
+<link rel="alternate" hreflang="it" href="https://weryc.github.io/planetary-studio/it/">
+<link rel="alternate" hreflang="x-default" href="https://weryc.github.io/planetary-studio/">
+<link rel="icon" type="image/png" href="../img/icon.png">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="it_IT">
+<meta property="og:title" content="Planetary Studio — elaborazione planetaria, dopo lo stacking">
+<meta property="og:description" content="Wavelet, deconvoluzione, maschere a livelli, nitidezza e rumore con reti neurali per Giove, Saturno, Marte, Luna e Sole. Gratuito, per Mac, Windows e Linux.">
+<meta property="og:image" content="https://weryc.github.io/planetary-studio/img/main-it.png">
+<meta property="og:url" content="https://weryc.github.io/planetary-studio/it/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="../style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Planetary Studio",
+  "inLanguage": "it",
+  "applicationCategory": "MultimediaApplication",
+  "applicationSubCategory": "Astrofotografia",
+  "operatingSystem": "macOS, Windows, Linux",
+  "description": "Programma di elaborazione per immagini già impilate di Giove, Saturno, Marte, Luna e Sole: wavelet, deconvoluzione, maschere a livelli, colore fotometrico, nitidezza intelligente e rumore intelligente.",
+  "url": "https://weryc.github.io/planetary-studio/it/",
+  "downloadUrl": "https://github.com/Weryc/planetary-studio/releases/latest",
+  "screenshot": "https://weryc.github.io/planetary-studio/img/main-it.png",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" },
+  "author": { "@type": "Person", "name": "Weryc" }
+}
+</script>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="../img/icon.png" alt="" width="28" height="28">Planetary Studio</a>
+    <nav>
+      <a href="#funzioni">Funzioni</a>
+      <a href="#scarica">Scarica</a>
+      <a href="#domande">Domande</a>
+      <a class="gh" href="https://github.com/Weryc/planetary-studio">GitHub</a>
+      <a class="lang" href="../" hreflang="en" lang="en">English</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="wrap">
+
+  <section class="hero">
+    <h1>Elaborazione planetaria, dopo lo stacking</h1>
+    <p class="lead">Apri lo stack di AutoStakkert! o RegiStax e finiscilo in una sola finestra: wavelet, deconvoluzione, colore, maschere a livelli e due cursori intelligenti per nitidezza e rumore. Per Giove, Saturno, Marte, Luna e Sole.</p>
+    <div class="cta">
+      <a class="btn" id="main-dl" href="#scarica">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+        <span id="main-dl-label">Scarica gratis</span>
+      </a>
+      <span class="small" id="main-dl-small">macOS · Windows · Linux · gratis per uso non commerciale</span>
+      <a class="small" href="#scarica">Altri sistemi e versioni</a>
+    </div>
+    <figure class="shot">
+      <img src="../img/main-it.png" alt="Planetary Studio con Saturno aperto e la scheda della nitidezza intelligente con la sua curva di risposta" width="1500" height="940">
+    </figure>
+    <p class="caption">Saturno, 19 settembre 2026, aperto e preelaborato con un clic. Tutte le immagini di questa pagina sono riprese dell'autore.</p>
+  </section>
+
+  <div class="points">
+    <div class="point"><h3>Tutti i sistemi</h3><p>macOS (Apple Silicon e Intel), Windows 10/11 e Linux, con le stesse funzioni.</p></div>
+    <div class="point"><h3>Un cursore per la nitidezza</h3><p>Una rete addestrata per ogni pianeta regola i livelli wavelet al posto tuo. Nessun dettaglio inventato.</p></div>
+    <div class="point"><h3>Livelli e maschere</h3><p>Anelli, globo, lune o una zona dipinta hanno ciascuno le proprie regolazioni e modalità di fusione.</p></div>
+    <div class="point"><h3>Non distruttivo</h3><p>Ogni passo è una scheda con interruttore: annulli, confronti prima e dopo, cambi idea.</p></div>
+  </div>
+
+  <h2 class="section-title" id="funzioni">Che cosa fa</h2>
+  <p class="section-sub">Planetary Studio copre la fase dopo lo stacking. Non impila i fotogrammi: apre TIFF, FITS, PNG e JPEG già impilati.</p>
+
+  <div class="feature">
+    <div class="text">
+      <span class="tag">Un clic</span>
+      <h3>Prima e dopo</h3>
+      <p>Alla prima apertura l'app può preelaborare l'immagine: nitidezza adatta al soggetto, riduzione del rumore, colore, livelli e raddrizzamento. Tutto resta modificabile.</p>
+      <p>La vista divisa mette a confronto l'uscita dello stacker e il risultato; la barra spaziatrice passa da uno all'altro.</p>
+    </div>
+    <img src="../img/saturn-before-after-it.png" alt="Saturno prima e dopo nella vista divisa" width="1500" height="940" loading="lazy">
+  </div>
+
+  <div class="feature">
+    <div class="text">
+      <span class="tag">Nitidezza intelligente</span>
+      <h3>Un cursore al posto di molti</h3>
+      <p>La scheda mostra quanto viene rafforzato ogni dettaglio, dai 64 ai 2 pixel, e dove finisce il dettaglio reale dell'immagine. La lasci alla rete o modelli la curva a mano.</p>
+      <p>Reti separate per Giove, Saturno, Marte e Luna, addestrate su stack di lucky imaging simulati fotogramma per fotogramma. I pixel li calcolano sempre le wavelet sul tuo segnale.</p>
+    </div>
+    <img src="../img/moon-detail-it.png" alt="Particolare lunare prima e dopo la nitidezza intelligente" width="1500" height="940" loading="lazy">
+  </div>
+
+  <div class="feature">
+    <div class="text">
+      <span class="tag">Rumore intelligente</span>
+      <h3>Toglie la grana, lascia le strutture</h3>
+      <p>Una seconda rete stima il rumore nella grana fine e media e nel colore, e toglie solo quello. Su immagini mai viste il suo errore è circa la metà di quello dei metodi classici.</p>
+      <p>Tre cursori: intensità, dettaglio e cielo. Gira sul tuo computer e non scarica nulla.</p>
+    </div>
+    <img src="../img/noise-it.png" alt="La scheda di riduzione del rumore sulla Luna" width="1500" height="940" loading="lazy">
+  </div>
+
+  <div class="feature">
+    <div class="text">
+      <span class="tag">Maschere a livelli</span>
+      <h3>Come i livelli di regolazione di Photoshop</h3>
+      <p>La maschera degli anelli si crea con un clic, e così quelle del globo e delle lune; oppure dipingi una zona con il pennello. Dentro ogni maschera aggiungi wavelet, rumore, contrasto o colore, con opacità e modalità di fusione.</p>
+    </div>
+    <img src="../img/saturn-masks-it.png" alt="Gli anelli di Saturno con una maschera propria" width="1500" height="940" loading="lazy">
+  </div>
+
+  <div class="feature">
+    <div class="text">
+      <span class="tag">Colore fotometrico</span>
+      <h3>Colore da spettri misurati</h3>
+      <p>Fasce, zone e anelli vengono portati verso spettri di albedo misurati di Giove e Saturno (Karkoschka 1998, Mallama et al. 2017) o verso le mappe di Hubble e Cassini. Anche Marte ha il suo riferimento.</p>
+    </div>
+    <img src="../img/saturn-colour-it.png" alt="La scheda del colore fotometrico su Saturno" width="1500" height="940" loading="lazy">
+  </div>
+
+  <div class="feature">
+    <div class="text">
+      <span class="tag">Conosce il cielo</span>
+      <h3>Riconosce, nomina, mette il nord in alto</h3>
+      <p>Distingue Saturno da Giove, Marte, Luna o Sole, trova e nomina le lune dall'ora della ripresa, indica i mari lunari e orienta l'immagine. La didascalia con data, filtro, scala e bussola si stampa sull'immagine esportata.</p>
+    </div>
+    <img src="../img/identify-it.png" alt="Saturno con le lune nominate" width="1500" height="940" loading="lazy">
+  </div>
+
+  <div class="feature">
+    <div class="text">
+      <span class="tag">Mosaici</span>
+      <h3>Mosaici di Luna e Sole</h3>
+      <p>Apri insieme più pannelli sovrapposti: vengono allineati, portati alla stessa luminosità e fusi lungo le giunzioni, preferendo il pannello più nitido dove si sovrappongono.</p>
+    </div>
+    <img src="../img/lunar-mosaic-it.png" alt="Due pannelli lunari fusi in un mosaico" width="1500" height="940" loading="lazy">
+  </div>
+
+  <h2 class="section-title">Tutte le funzioni</h2>
+  <p class="section-sub">Interfaccia in italiano e inglese. Accelerazione GPU (Metal, DirectX 12, Vulkan) quando c'è, altrimenti il processore.</p>
+  <div class="all">
+    <div>
+      <h3>Elaborazione</h3>
+      <ul>
+        <li><b>Nitidezza intelligente</b> per Giove, Saturno, Marte e Luna</li>
+        <li><b>Rumore intelligente</b> addestrato su stack simulati</li>
+        <li><b>Deconvoluzione</b> Richardson–Lucy e Wiener, con protezione dagli aloni</li>
+        <li><b>Wavelet</b>, contrasto, livelli e curve per canale</li>
+        <li><b>Pennello anti-alone</b> per gli anelli scuri</li>
+        <li><b>Allineamento RGB</b> per la dispersione atmosferica</li>
+        <li><b>Colore fotometrico</b>; falsi colori per il Sole</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Più riprese insieme</h3>
+      <ul>
+        <li><b>Derotazione di Giove e Saturno</b> con globo e mappa cilindrica</li>
+        <li><b>Mono → RGB e LRGB</b>, classico o derotato</li>
+        <li><b>Animazione</b>: GIF e MP4 con fotogrammi interpolati</li>
+        <li><b>Mosaici</b> di Luna e Sole</li>
+        <li><b>Elaborazione in serie</b> di un'intera cartella</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Flusso di lavoro</h3>
+      <ul>
+        <li>Legge i log di <b>FireCapture, SharpCap e AutoStakkert!</b></li>
+        <li><b>Configurazioni dello strumento</b> salvate con un nome</li>
+        <li>Prima/dopo, vista divisa, <b>anteprima su ROI</b></li>
+        <li>Esporta <b>TIFF a 16 bit</b>, PNG e JPEG</li>
+        <li>Ponte facoltativo con <b>BlurXTerminator</b></li>
+      </ul>
+    </div>
+  </div>
+
+  <h2 class="section-title" id="scarica">Scarica</h2>
+  <p class="section-sub">Versione <span data-version>più recente</span>. Gratuito per qualsiasi uso non commerciale: hobby, studio, scuole, associazioni.</p>
+  <div class="downloads">
+    <a class="dl" data-asset="mac-arm" href="https://github.com/Weryc/planetary-studio/releases/latest"><strong>macOS · Apple Silicon</strong><span>M1 e successivi · DMG</span><span class="size"></span></a>
+    <a class="dl" data-asset="mac-intel" href="https://github.com/Weryc/planetary-studio/releases/latest"><strong>macOS · Intel</strong><span>DMG</span><span class="size"></span></a>
+    <a class="dl" data-asset="windows" href="https://github.com/Weryc/planetary-studio/releases/latest"><strong>Windows 10/11</strong><span>64 bit · zip portatile, nessuna installazione</span><span class="size"></span></a>
+    <a class="dl" data-asset="linux" href="https://github.com/Weryc/planetary-studio/releases/latest"><strong>Linux</strong><span>x86_64 · AppImage, serve Vulkan</span><span class="size"></span></a>
+  </div>
+  <p class="caption">Disponibili anche: <a data-asset="mac-universal" href="https://github.com/Weryc/planetary-studio/releases/latest">DMG universale per macOS</a> · <a href="https://github.com/Weryc/planetary-studio/releases/latest">tar.gz per Linux</a> · <a href="https://github.com/Weryc/planetary-studio/releases">tutte le versioni</a> · <a href="https://github.com/Weryc/planetary-studio/blob/main/README.it.md#compilare-dai-sorgenti">compilare dai sorgenti</a></p>
+  <div class="note">
+    <b>Primo avvio.</b> L'app non è firmata con un certificato Apple o Microsoft a pagamento, quindi il sistema avvisa la prima volta:
+    <ul>
+      <li><b>macOS</b>: clic destro sull'app → <i>Apri</i> → <i>Apri</i>. Sulle versioni recenti: <i>Impostazioni di Sistema → Privacy e sicurezza → Apri comunque</i>.</li>
+      <li><b>Windows</b>: nella finestra SmartScreen clicca <i>Ulteriori informazioni</i> → <i>Esegui comunque</i>.</li>
+      <li><b>Linux</b>: rendi eseguibile l'AppImage con <code>chmod +x</code> e avvialo.</li>
+    </ul>
+  </div>
+
+  <h2 class="section-title" id="domande">Domande</h2>
+  <div class="faq">
+    <details><summary>Sostituisce RegiStax?</summary><p>Sostituisce la parte di RegiStax che viene dopo lo stacking: wavelet, deconvoluzione, colore, rifinitura. Non impila i fotogrammi; per quello restano AutoStakkert!, RegiStax o simili.</p></details>
+    <details><summary>Inventa dettagli?</summary><p>No. Le reti decidono solo quanto rafforzare ogni scala di dettaglio e quanto rumore togliere; i pixel li calcolano le wavelet e la riduzione del rumore sul tuo segnale.</p></details>
+    <details><summary>Su quali soggetti funziona?</summary><p>Giove, Saturno, Marte, Luna e Sole. Per Giove, Saturno, Marte e Luna ci sono reti dedicate.</p></details>
+    <details><summary>Serve una scheda grafica?</summary><p>No. Se c'è, l'app la usa (Metal, DirectX 12, Vulkan); altrimenti lavora sul processore.</p></details>
+    <details><summary>È gratuito?</summary><p>Sì, per qualsiasi uso non commerciale. Il codice è consultabile con licenza PolyForm Noncommercial 1.0.0. Per un uso commerciale <a href="https://github.com/Weryc/planetary-studio/issues">apri una segnalazione</a> e chiedi.</p></details>
+    <details><summary>Hai trovato un errore o hai un'idea?</summary><p><a href="https://github.com/Weryc/planetary-studio/issues">Apri una segnalazione su GitHub</a>. Sono particolarmente utili le immagini che l'app tratta male.</p></details>
+  </div>
+
+</div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© 2026 Weryc · <a href="https://github.com/Weryc/planetary-studio/blob/main/LICENSE.md">PolyForm Noncommercial 1.0.0</a></span>
+    <span><a href="https://github.com/Weryc/planetary-studio">Codice su GitHub</a> · <a href="../" hreflang="en">English</a></span>
+  </div>
+</footer>
+
+<script src="../download.js"></script>
+</body>
+</html>
