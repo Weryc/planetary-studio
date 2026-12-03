@@ -2578,12 +2578,22 @@ fn levels_editor(ui: &mut Ui, p: &mut ToneParams, channel: Option<usize>, layer:
 
 // ---- export ------------------------------------------------------------------------------
 
+/// In che formato si esporta: l'estensione e, per il TIFF, la profondità.
+pub struct ExportFormat<'a> {
+    pub extension: &'a mut String,
+    pub float_tiff: &'a mut bool,
+}
+
 /// What the exported file is called: an editable base name, keywords added after it, the
-/// user's suffix, and the resulting name (`stem`, without extension).
+/// user's suffix (or instead the WinJUPOS style, which needs the capture's time), and the
+/// resulting name (`stem`, without extension).
 pub struct ExportName<'a> {
     pub base: &'a mut String,
     pub keywords: &'a mut Vec<NameKeyword>,
     pub suffix: &'a mut String,
+    pub winjupos: &'a mut bool,
+    pub time_known: bool,
+    pub observer_known: bool,
     pub stem: &'a str,
 }
 
@@ -2616,60 +2626,88 @@ fn export_card(ui: &mut Ui, step: &str, icon: MaterialIcon, title: &str, body: i
 /// settings' file. `source`: the original file; `last`: the last file exported; `size`: the
 /// "Dimensione" card's content (resize on export), drawn between format and name.
 #[allow(clippy::too_many_arguments)]
-pub fn export_body(ui: &mut Ui, format: &mut String, name: &mut ExportName, source: &std::path::Path, mono: bool, last: Option<&std::path::Path>, actions: &mut Vec<PanelAction>, size: impl FnOnce(&mut Ui)) {
+pub fn export_body(ui: &mut Ui, format: ExportFormat, name: &mut ExportName, source: &std::path::Path, mono: bool, last: Option<&std::path::Path>, actions: &mut Vec<PanelAction>, size: impl FnOnce(&mut Ui)) {
     export_card(ui, "1", ICON_IMAGE, tl("Formato"), |ui| {
-        let mut picked = match format.as_str() {
+        let current = match format.extension.as_str() {
             "png" => "png",
             "jpg" | "jpeg" => "jpg",
+            "fit" | "fits" | "fts" => "fits",
+            _ if *format.float_tiff => "tif32",
             _ => "tif",
         };
-        if segmented(ui, &mut picked, &[("tif", None, tl("TIFF 16 bit")), ("png", None, tl("PNG 16 bit")), ("jpg", None, "JPEG")]) {
-            *format = picked.to_string();
+        let mut picked = current;
+        // Due righe di una stessa scelta: in una sola non starebbero nel pannello.
+        segmented(ui, &mut picked, &[("tif", None, tl("TIFF 16 bit")), ("tif32", None, tl("TIFF 32 bit float"))]);
+        segmented(ui, &mut picked, &[("fits", None, tl("FITS 32 bit")), ("png", None, tl("PNG 16 bit")), ("jpg", None, "JPEG")]);
+        if picked != current {
+            if picked.starts_with("tif") {
+                *format.float_tiff = picked == "tif32";
+                *format.extension = "tif".to_string();
+            } else {
+                *format.extension = picked.to_string();
+            }
         }
         hint(
             ui,
-            match format.as_str() {
+            match picked {
                 "jpg" => tl("8 bit, compresso: per condividere. Perde dettaglio nelle ombre."),
                 "png" => tl("16 bit senza perdite. Va bene per il web e per altri programmi."),
+                "fits" => tl("32 bit in virgola mobile, con data, strumento e filtro nell'intestazione: per l'archivio e i programmi di astronomia."),
+                "tif32" => tl("32 bit in virgola mobile, senza arrotondamenti. File grande il doppio, che non tutti i programmi aprono."),
                 _ => tl("16 bit senza perdite. Il formato da usare per ulteriori elaborazioni."),
             },
         );
-        if mono && *format == "jpg" {
+        if mono && picked == "jpg" {
             hint(ui, tl("L'immagine è in bianco e nero: il JPEG sarà in scala di grigi."));
         }
     });
     export_card(ui, "2", ICON_PHOTO_SIZE_SELECT_LARGE, tl("Dimensione"), size);
     export_card(ui, "3", ICON_EDIT, tl("Nome del file"), |ui| {
         let original = source.file_stem().and_then(|s| s.to_str()).unwrap_or(tl("immagine"));
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(name.base).desired_width(ui.available_width() - 30.0).hint_text(original));
-            if icon_button(ui, ICON_RESTART_ALT, tl("Torna al nome dell'originale")).clicked() {
-                *name.base = original.to_string();
+        toggle_row(ui, name.winjupos, tl("Nome nello stile WinJUPOS"));
+        let winjupos = *name.winjupos && name.time_known;
+        if winjupos {
+            note(ui, tl("Data e ora UT con i decimi di minuto, osservatore e filtro: AAAA-MM-GG-hhmm_d-Osservatore-Filtro."));
+            if !name.observer_known {
+                note(ui, tl("Scrivi il tuo nome in Impostazioni → I tuoi dati per averlo nel nome."));
             }
-        });
-        ui.add_space(theme::space::XS);
-        ui.label(RichText::new(tl("Aggiungi al nome")).size(theme::size::SMALL).color(TEXT_WEAK));
-        ui.horizontal_wrapped(|ui| {
-            for k in NameKeyword::ALL {
-                let mut on = name.keywords.contains(&k);
-                if ui.toggle_value(&mut on, k.label()).on_hover_text(keyword_help(k)).changed() {
-                    if on {
-                        name.keywords.push(k);
-                    } else {
-                        name.keywords.retain(|x| *x != k);
-                    }
-                }
-            }
-        });
-        if name.keywords.contains(&NameKeyword::Suffix) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tl("Suffisso")).size(theme::size::SMALL).color(TEXT_WEAK));
-                ui.add(egui::TextEdit::singleline(name.suffix).desired_width(90.0));
-            });
+        } else if *name.winjupos {
+            note(ui, tl("Manca l'ora della ripresa (log, intestazione, nome del file o «Identifica e annota»): si usa il nome qui sotto."));
         }
         ui.add_space(theme::space::XS);
+        ui.add_enabled_ui(!winjupos, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(name.base).desired_width(ui.available_width() - 30.0).hint_text(original));
+                if icon_button(ui, ICON_RESTART_ALT, tl("Torna al nome dell'originale")).clicked() {
+                    *name.base = original.to_string();
+                }
+            });
+        });
+        ui.add_space(theme::space::XS);
+        ui.add_enabled_ui(!winjupos, |ui| {
+            ui.label(RichText::new(tl("Aggiungi al nome")).size(theme::size::SMALL).color(TEXT_WEAK));
+            ui.horizontal_wrapped(|ui| {
+                for k in NameKeyword::ALL {
+                    let mut on = name.keywords.contains(&k);
+                    if ui.toggle_value(&mut on, k.label()).on_hover_text(keyword_help(k)).changed() {
+                        if on {
+                            name.keywords.push(k);
+                        } else {
+                            name.keywords.retain(|x| *x != k);
+                        }
+                    }
+                }
+            });
+            if name.keywords.contains(&NameKeyword::Suffix) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tl("Suffisso")).size(theme::size::SMALL).color(TEXT_WEAK));
+                    ui.add(egui::TextEdit::singleline(name.suffix).desired_width(90.0));
+                });
+            }
+        });
+        ui.add_space(theme::space::XS);
         // The resulting name, wrapped rather than widening the panel.
-        ui.add(egui::Label::new(RichText::new(format!("→ {}.{format}", name.stem)).size(theme::size::BODY).color(TEXT).monospace()).wrap());
+        ui.add(egui::Label::new(RichText::new(format!("→ {}.{}", name.stem, format.extension)).size(theme::size::BODY).color(TEXT).monospace()).wrap());
         hint(ui, &tr!("Nella cartella dell'originale, {}. Se il file esiste, si aggiunge un numero: niente viene sovrascritto.", "In the original's folder, {}. If the file exists, a number is added: nothing is overwritten.", source.parent().map(|p| p.display().to_string()).unwrap_or_default()));
     });
     export_card(ui, "4", ICON_IOS_SHARE, tl("Esporta"), |ui| {

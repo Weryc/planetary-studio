@@ -107,6 +107,12 @@ pub struct Preferences {
     pub current_area: String,
     /// File format of quick exports (extension), the last one chosen.
     pub export_format: String,
+    /// TIFF in virgola mobile a 32 bit invece che a 16 bit (stessa estensione).
+    #[serde(default)]
+    pub export_tiff_float: bool,
+    /// Nome dei file esportati nello stile di WinJUPOS, quando l'ora della ripresa è nota.
+    #[serde(default)]
+    pub export_winjupos: bool,
     /// Added to the original's name when exporting next to it.
     pub export_suffix: String,
     /// The equipment configurations the user saved, by name.
@@ -304,6 +310,8 @@ impl Default for Preferences {
             expanded: HashSet::new(),
             current_area: Group::Sharpness.name().to_string(),
             export_format: "tif".into(),
+            export_tiff_float: false,
+            export_winjupos: false,
             export_suffix: "_ps".into(),
             export_keywords: default_keywords(),
             saved_setups: Vec::new(),
@@ -519,7 +527,7 @@ impl SettingsWindow {
                 toggle_row(ui, &mut prefs.identify_tab_on_open, tl("Apri subito la scheda «Identifica e annota» se conosco oggetto e data"));
                 ui.add_space(theme::space::L);
                 section(ui, tl("I TUOI DATI"));
-                note(ui, tl("Compaiono nelle annotazioni stampate sull'immagine, quando i campi della scheda «Identifica e annota» sono vuoti."));
+                note(ui, tl("Compaiono nelle annotazioni stampate sull'immagine, quando i campi della scheda «Identifica e annota» sono vuoti. Il nome va anche nei metadati e nel nome WinJUPOS dei file esportati."));
                 for (label, value, hint) in [
                     (tl("Nome"), &mut prefs.profile.author, tl("Nome e cognome")),
                     (tl("Luogo"), &mut prefs.profile.location, tl("Città, paese")),

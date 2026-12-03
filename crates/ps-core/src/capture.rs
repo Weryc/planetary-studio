@@ -386,7 +386,7 @@ fn from_fits_header(bytes: &[u8]) -> Option<CaptureInfo> {
             continue;
         }
         let key = text[..8].trim();
-        let value = text[10..].split('/').next().unwrap_or("").trim().trim_matches('\'').trim().to_string();
+        let value = crate::fits::string_value(&text[10..]);
         if value.is_empty() {
             continue;
         }
