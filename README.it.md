@@ -88,6 +88,7 @@ Apri insieme più pannelli sovrapposti: vengono allineati, portati alla stessa l
 - **Pennello anti-alone**: si dipinge sopra un anello scuro e viene misurato e sollevato.
 - **Allineamento RGB** quando si misura la dispersione atmosferica, applicato solo se i bordi dei tre canali coincidono meglio.
 - **Colore fotometrico** per Giove, Saturno e Marte; falsi colori per il Sole.
+- **Disco solare + protuberanze**: il lembo è trovato in automatico (anche se il Sole esce dall'inquadratura) e le protuberanze deboli hanno un tono tutto loro, con un raccordo senza gradino e il disco invertito a scelta.
 - **Maschere a livelli** con modalità di fusione, maschere automatiche per anelli, globo e lune.
 - **Preelaborazione automatica** all'apertura, a scelta.
 

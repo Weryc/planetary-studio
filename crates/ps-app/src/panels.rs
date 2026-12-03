@@ -1663,6 +1663,59 @@ pub fn suncolor_body(ui: &mut Ui, p: &mut ps_core::suncolor::SunColorParams, sun
     ParamSlider::new(tl("Intensità"), &mut p.strength, 0.0..=1.0, 1.0).help(tl("0 = immagine com'è, 1 = colore pieno della tavolozza")).show(ui);
 }
 
+/// "Disco e protuberanze": the limb found, then the prominences' tone and the inverted disk.
+/// `show`: whether the limb is shown over the picture.
+pub fn prominence_body(ui: &mut Ui, p: &mut ps_core::prominence::ProminenceParams, source: &std::sync::Arc<ps_core::Image>, source_gen: u64, show: &mut bool) {
+    use ps_core::prominence::{Limb, ProminenceParams, find_limb};
+    hint(ui, tl("Fa emergere le protuberanze, molto più deboli del disco, con un tono a parte fuori dal lembo; dentro il disco il tono resta quello delle altre schede."));
+    ui.add_space(theme::space::S);
+    // The limb, found once per image (the worker finds it again on its own thread).
+    let id = egui::Id::unique("prominence-limb");
+    let cached = ui.ctx().data(|d| d.get_temp::<(u64, Option<Limb>)>(id)).filter(|(g, _)| *g == source_gen);
+    let limb = match cached {
+        Some((_, limb)) => limb,
+        None => {
+            let limb = find_limb(source);
+            ui.ctx().data_mut(|d| d.insert_temp(id, (source_gen, limb)));
+            limb
+        }
+    };
+    match limb {
+        Some(l) => {
+            ui.horizontal(|ui| {
+                ui.label(ICON_CHECK_CIRCLE.rich_text().color(SUCCESS));
+                note(ui, &tr!("Lembo trovato: centro {:.0}, {:.0} · raggio {:.0} px", "Limb found: centre {:.0}, {:.0} · radius {:.0} px", l.cx, l.cy, l.radius));
+            });
+            if l.visible < 0.9 {
+                note(ui, &tr!("Disco parziale: bordo misurato sul {:.0} % del cerchio.", "Partial disk: edge measured on {:.0} % of the circle.", 100.0 * l.visible));
+            }
+        }
+        None => {
+            ui.horizontal(|ui| {
+                ui.label(ICON_WARNING.rich_text().color(WARNING));
+                note(ui, tl("Lembo non trovato: serve il bordo del disco netto contro il cielo."));
+            });
+        }
+    }
+    if limb.is_some() {
+        if *show {
+            // Like the masks' tools: the overlay stays only while its switch is in view.
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(MASK_TOOLS_SHOWN), true));
+        }
+        toggle_row(ui, show, tl("Mostra il lembo")).on_hover_text(tl("In rosso il lembo trovato e, velata, la zona dove si schiariscono le protuberanze"));
+    }
+    ui.add_space(theme::space::S);
+    let d = ProminenceParams::default();
+    ParamSlider::new(tl("Schiarimento"), &mut p.boost, 0.0..=40.0, d.boost).decimals(1).help(tl("Quanto si schiarisce la luce debole fuori dal disco: 0 = come il disco")).show(ui);
+    ParamSlider::new(tl("Gamma"), &mut p.gamma, 0.3..=2.0, d.gamma).decimals(2).help(tl("Sotto 1 schiarisce di più le parti più deboli delle protuberanze")).show(ui);
+    ParamSlider::new(tl("Nero del cielo"), &mut p.black, 0.0..=0.2, d.black).decimals(3).help(tl("Quello che resta nero fuori dal disco, in frazione del salto fra cielo e lembo: alzalo se il rumore del cielo diventa grigio")).show(ui);
+    let mut feather = p.feather * 100.0;
+    ParamSlider::new(tl("Sfumatura sul lembo"), &mut feather, 0.2..=5.0, d.feather * 100.0).decimals(1).suffix(" %").help(tl("Larghezza del raccordo fra i due toni, in percentuale del raggio")).show(ui);
+    p.feather = feather / 100.0;
+    ui.add_space(theme::space::XS);
+    toggle_row(ui, &mut p.invert_disk, tl("Disco invertito")).on_hover_text(tl("Il disco in negativo e le protuberanze in positivo: il bordo del disco diventa la parte più chiara e i filamenti risaltano chiari"));
+}
+
 /// "Colore fotometrico": Jupiter's band colours carried onto a NASA map's.
 /// `body`: the picture's subject, whose references are offered.
 pub fn photocolor_body(ui: &mut Ui, p: &mut ps_core::photocolor::PhotoColorParams, body: Option<ps_core::capture::Body>) {

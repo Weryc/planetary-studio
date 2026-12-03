@@ -4,7 +4,7 @@
 //! ```text
 //! source → RGB align → BlurXTerminator → deconvolution ─┬→ finishing ──────────┐
 //!                                                       └→ layer k: finishing_k ┤ blend by mask
-//!                                                                               └→ Mineral Moon → solar colour → out
+//!                                                                               └→ Mineral Moon → disk + prominences → solar colour → out
 //! finishing = noise reduction → wavelets → contrast → dering → levels/curves → colour
 //! ```
 //! Deconvolution is shared: the blur is the same everywhere. Each layer re-runs the finishing
@@ -24,6 +24,7 @@ use crate::dering::{self, DeringParams};
 use crate::enhance::{self, ContrastParams, NoiseParams, ToneParams};
 use crate::mask::MaskSpec;
 use crate::photocolor::PhotoColorParams;
+use crate::prominence::ProminenceParams;
 use crate::psf::Psf;
 use crate::smart::SmartParams;
 use crate::suncolor::SunColorParams;
@@ -45,6 +46,9 @@ pub const RING_MASK: u64 = u64::MAX - 2;
 /// Id under which [`Aux::masks`] carries where "Nitidezza intelligente" works when it leaves
 /// the sky out ([`crate::mask::subject_and_moons`]).
 pub const SMART_MASK: u64 = u64::MAX - 1;
+/// Id under which [`Aux::masks`] carries the Sun's normalised radius
+/// ([`crate::prominence::rho_plane`]) for the disk + prominences composite.
+pub const SUN_LIMB_MASK: u64 = u64::MAX - 3;
 
 /// Decompositions kept in memory (base wavelets + one layer with different transform settings).
 const DECOMPOSITION_CACHE: usize = 2;
@@ -142,6 +146,8 @@ pub struct Pipeline {
     pub mineral: Module<MineralParams>,
     /// False colour for solar images (yellows, whites, H-alpha orange…).
     pub suncolor: Module<SunColorParams>,
+    /// The Sun's disk and prominences toned apart (and the disk optionally in negative).
+    pub prominence: Module<ProminenceParams>,
 }
 
 impl Default for Pipeline {
@@ -162,6 +168,7 @@ impl Default for Pipeline {
             layers: Vec::new(),
             mineral: Module::off(MineralParams::default()),
             suncolor: Module::off(SunColorParams::neutral()),
+            prominence: Module::off(ProminenceParams::default()),
         }
     }
 }
@@ -272,11 +279,13 @@ pub enum Stage {
     Moons,
     /// False colour for solar images.
     SunColor,
+    /// The Sun's disk + prominences composite, before the false colour.
+    Prominence,
 }
 
 impl Stage {
     /// Every stage, in processing order.
-    pub const ALL: [Stage; 17] = [
+    pub const ALL: [Stage; 18] = [
         Stage::Align,
         Stage::Bxt,
         Stage::Deconv,
@@ -293,6 +302,7 @@ impl Stage {
         Stage::Rings,
         Stage::Moons,
         Stage::Mineral,
+        Stage::Prominence,
         Stage::SunColor,
     ];
 
@@ -315,6 +325,7 @@ impl Stage {
             Stage::Rings => tl("Anelli di Saturno"),
             Stage::Moons => tl("Lune"),
             Stage::SunColor => tl("Colorazione solare"),
+            Stage::Prominence => tl("Disco e protuberanze"),
         }
     }
 }
@@ -409,6 +420,11 @@ pub fn needs_smart_mask(p: &Pipeline) -> bool {
     p.smart.enabled && !p.smart.params.is_neutral() && !p.smart.params.include_sky
 }
 
+/// Whether the pipeline needs the Sun's limb: the disk + prominences composite is on.
+pub fn needs_sun_limb(p: &Pipeline) -> bool {
+    p.prominence.enabled && !p.prominence.params.is_neutral()
+}
+
 /// The full-size masks a pipeline needs for `source` (for [`Aux::masks`]): the enabled layers'
 /// and, when used, the anti-ringing area and the painted ring; the subject when the smart
 /// sharpening leaves the sky out.
@@ -422,6 +438,9 @@ pub fn masks_for(p: &Pipeline, source: &Image) -> Vec<(u64, Arc<Vec<f32>>, u64)>
     }
     if needs_smart_mask(p) {
         masks.push((SMART_MASK, Arc::new(crate::mask::subject_and_moons(source)), next_generation()));
+    }
+    if needs_sun_limb(p) {
+        masks.push((SUN_LIMB_MASK, Arc::new(crate::prominence::rho_plane(source)), next_generation()));
     }
     masks
 }
@@ -572,6 +591,7 @@ pub struct Processor {
     add_blend: HashMap<u64, Option<Slot<BlendKey>>>,
     mineral: Option<Slot<(MineralParams, u64)>>,
     suncolor: Option<Slot<SunColorParams>>,
+    prominence: Option<Slot<(ProminenceParams, u64)>>,
     gamut: Option<Slot<()>>,
     decompositions: Vec<WaveletCache>,
     /// The guided noise reduction's measures of the source (by its generation).
@@ -968,6 +988,20 @@ impl Processor {
             stage!(Stage::Mineral, self.mineral, (p.mineral.params.clone(), lum_gen), |img: &Image| Some(apply_mineral(img, &p.mineral.params, lum)));
         }
 
+        // The Sun's disk and prominences, each with its own tone: on the finished tones, before
+        // the false colour (which then colours both alike).
+        if needs_sun_limb(p) {
+            let params = &p.prominence.params;
+            let limb = aux.masks.iter().find(|(id, ..)| *id == SUN_LIMB_MASK).filter(|(_, plane, _)| plane.len() == frame.0.width() * frame.0.height());
+            match limb {
+                None => warnings.push((Stage::Prominence, tl("manca la posizione del lembo del Sole").to_string())),
+                Some((_, rho, rho_gen)) => match crate::prominence::measure(&frame.0, rho, params) {
+                    Err(why) => warnings.push((Stage::Prominence, why.to_string())),
+                    Ok(levels) => stage!(Stage::Prominence, self.prominence, (params.clone(), *rho_gen), |img: &Image| Some(crate::prominence::apply(img, rho, params, levels))),
+                },
+            }
+        }
+
         if p.suncolor.enabled && !p.suncolor.params.is_neutral() {
             stage!(Stage::SunColor, self.suncolor, p.suncolor.params.clone(), |img: &Image| Some(crate::suncolor::apply(img, &p.suncolor.params)));
         }
@@ -1013,6 +1047,7 @@ impl Processor {
         self.add_blend.clear();
         self.mineral = None;
         self.suncolor = None;
+        self.prominence = None;
         self.gamut = None;
     }
 }
