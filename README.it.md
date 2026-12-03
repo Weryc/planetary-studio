@@ -144,6 +144,20 @@ Prendi l'ultima versione dalla **[pagina delle Release](../../releases/latest)**
 
 **È gratuito?** Sì, per qualsiasi uso non commerciale.
 
+## Riga di comando
+
+`ps-cli` elabora immagini senza aprire la finestra, con la stessa logica dell'app e solo sul processore.
+
+```bash
+ps-cli process serata/ --out pronte                          # preelaborazione automatica
+ps-cli process *.tif --settings giove.pspipe --resize 150%   # impostazioni salvate dall'app
+ps-cli info serata/*.tif                                     # dimensioni, soggetto, ripresa
+```
+
+Senza `--out` i risultati vanno in una sottocartella `elaborate/` accanto agli originali; nessun file viene sovrascritto senza `--overwrite`. Il soggetto si può indicare con `--subject giove|saturno|marte|luna|sole`; `ps-cli --help` elenca tutte le opzioni. Le preferenze salvate dall'app (come lo strumento preferito) non vengono lette: la strumentazione è quella del log di ripresa accanto al file.
+
+Dove si trova: su macOS in `Planetary Studio.app/Contents/MacOS/ps-cli`, nello zip di Windows come `ps-cli.exe`, nel tar.gz di Linux (non nell'AppImage). Dai sorgenti: `cargo run --release -p ps-cli -- --help`.
+
 ## Compilare dai sorgenti
 
 Serve [Rust](https://rustup.rs) (stable).

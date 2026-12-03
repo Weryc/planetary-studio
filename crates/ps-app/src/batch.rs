@@ -3,11 +3,10 @@
 //! saved, one after the other in the background, with progress and a way to stop.
 
 use crate::export_info::Shot;
-use crate::instrument::CaptureState;
 use eframe::egui;
-use ps_core::analysis::analyze;
+use ps_core::develop::{self, Opened};
 use ps_core::equipment::Setup;
-use ps_core::pipeline::{Aux, Pipeline, Processor, next_generation};
+use ps_core::pipeline::Pipeline;
 use ps_core::preset::AutoStrength;
 use ps_core::wavelet::ScaleMode;
 use std::path::{Path, PathBuf};
@@ -61,36 +60,18 @@ pub struct Run {
     cancel: Arc<AtomicBool>,
 }
 
-/// The first free name `stem{suffix}.ext` (then `-2`, `-3`…) in `dir`.
-pub fn free_name(dir: &Path, stem: &str, suffix: &str, extension: &str) -> PathBuf {
-    (1..)
-        .map(|k| dir.join(if k == 1 { format!("{stem}{suffix}.{extension}") } else { format!("{stem}{suffix}-{k}.{extension}") }))
-        .find(|p| !p.exists())
-        .expect("some name is free")
-}
+pub use ps_core::develop::free_name;
 
 /// One image through the job's settings.
 fn process(path: &Path, job: &Job, cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
     let image = ps_io::load(path).map_err(|e| e.to_string())?;
-    let mut analysis = analyze(&image);
-    let mut capture = CaptureState::read(path);
-    capture.body = capture.body.or(analysis.planet);
-    capture.measure(&image, &analysis);
-    let setup = Setup::from_capture(&capture.info, &job.setup);
-    analysis.optics = setup.optics();
-    analysis.curve_net = capture.body.and_then(|b| ps_core::curve_net::suggestion(&image, &analysis, b).ok());
+    let opened = Opened::new(path, image, &job.setup, None);
     let pipeline = match job.mode {
-        Mode::Preprocessed => ps_core::preset::preprocessed(analysis.kind, &analysis, &image, capture.body, job.strength, job.scales),
-        Mode::Current => {
-            let mut p = Pipeline { layers: Vec::new(), ..job.current.clone() };
-            p.dering.params.strokes.clear();
-            p
-        }
+        Mode::Preprocessed => opened.preprocessed(job.strength, job.scales),
+        Mode::Current => develop::without_masks(&job.current),
     };
-    let source = Arc::new(image);
-    let masks = ps_core::pipeline::masks_for(&pipeline, &source);
-    let aux = Aux { masks: &masks, ..Default::default() };
-    let Some(out) = Processor::default().run(source, next_generation(), &pipeline, &aux, &|| cancel.load(Ordering::Relaxed), &|_, _| {}) else {
+    let Opened { image, capture, setup, .. } = opened;
+    let Some(out) = develop::run(image, &pipeline, None, &|| cancel.load(Ordering::Relaxed)) else {
         return Ok(None);
     };
     let shot = Shot { capture: &capture, setup: &setup, chosen_time: None, chosen_body: None, mono: out.image.is_mono() };

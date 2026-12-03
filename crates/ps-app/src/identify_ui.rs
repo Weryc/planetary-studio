@@ -264,16 +264,13 @@ impl IdentifyState {
             self.fit_note = Some(match fit {
                 // By itself it only acts when the moons agree: all of them, or at least two.
                 Some(f) if automatic && day_only && f.matched < 2 => tr!("Del file si conosce solo il giorno e le lune riconoscibili sono meno di due: indica l'ora della ripresa per posizionarle.", "Only the day of the capture is known and fewer than two moons can be told apart: give the time of the capture to place them."),
-                Some(f) if automatic && (f.matched < 2.min(f.total) || (day_only && f.matched < 2)) => tr!("Solo {} lune su {} cadono su un punto luminoso: regola a mano o ricalcola.", "Only {} of {} moons land on a bright spot: adjust by hand or fit again.", f.matched, f.total),
+                Some(f) if automatic && !ps_core::identify::fit_agrees(&f, day_only) => tr!("Solo {} lune su {} cadono su un punto luminoso: regola a mano o ricalcola.", "Only {} of {} moons land on a bright spot: adjust by hand or fit again.", f.matched, f.total),
                 Some(f) => {
                     self.time = Some(f.when);
                     self.manual = Some(f.orientation);
                     self.fit_applied = true;
                     if upright {
-                        let (mirror, degrees) = f.orientation.upright();
-                        if mirror || degrees.rem_euclid(360.0).min(360.0 - degrees.rem_euclid(360.0)) >= 0.5 {
-                            self.upright_pending = Some((mirror, degrees));
-                        }
+                        self.upright_pending = ps_core::identify::upright_turn(f.orientation).or(self.upright_pending);
                     }
                     let turn = ((f.orientation.angle - start.angle + 180.0).rem_euclid(360.0)) - 180.0;
                     tr!("{} lune su {} sui punti luminosi · ora {:+.1} min · rotazione {:+.1}°", "{} of {} moons on bright spots · time {:+.1} min · rotation {:+.1}°", f.matched, f.total, f.shift_min, turn)
@@ -323,10 +320,7 @@ impl IdentifyState {
         let (tx, rx) = channel();
         let (image, ctx) = (Arc::clone(image), ctx.clone());
         let upright = self.fit_upright;
-        // The name gave only the day (midnight): the capture may be at any hour of it, so
-        // the search starts from noon and covers the whole day.
-        let day_only = when.hour == 0 && when.minute == 0 && when.second == 0.0;
-        let (from, window) = if day_only { (Moment { hour: 12, ..when }, 720.0) } else { (when, 180.0) };
+        let (from, window, day_only) = ps_core::identify::fit_window(&when);
         std::thread::spawn(move || {
             tx.send(ps_core::identify::fit_time_with(&image, body, &from, or, window, true)).ok();
             ctx.request_repaint();

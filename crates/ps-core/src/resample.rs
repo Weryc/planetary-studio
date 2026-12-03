@@ -165,6 +165,39 @@ pub fn method_for(kind: ImageKind, sun: bool) -> (Method, f32, &'static str) {
     }
 }
 
+/// Smallest and largest enlargement factor offered.
+pub const MIN_SCALE: f32 = 0.1;
+pub const MAX_SCALE: f32 = 16.0;
+/// No side longer than this (memory: 30000² RGB floats would be 10 GB).
+pub const MAX_SIDE: f32 = 24_000.0;
+
+/// `scale` kept within what a `w`×`h` image can be resized by.
+pub fn clamp_scale(scale: f32, w: usize, h: usize) -> f32 {
+    let largest = w.max(h).max(1) as f32;
+    scale.clamp(MIN_SCALE, MAX_SCALE.min(MAX_SIDE / largest))
+}
+
+/// The size of a `w`×`h` image resized by `scale` (the aspect ratio is locked).
+pub fn output_size(w: usize, h: usize, scale: f32) -> (usize, usize) {
+    (((w as f32 * scale).round() as usize).max(1), ((h as f32 * scale).round() as usize).max(1))
+}
+
+/// Method and anti-halo amount actually used, and why: the subject's unless chosen.
+pub fn chosen_method(kind: ImageKind, sun: bool, method: Option<Method>, anti_ringing: Option<f32>) -> (Method, f32, &'static str) {
+    let (m, a, why) = method_for(kind, sun);
+    (method.unwrap_or(m), anti_ringing.unwrap_or(if method.is_some_and(|m| !m.overshoots()) { 0.0 } else { a }), why)
+}
+
+/// What resizing a `w`×`h` image by `scale` applies, if it changes anything.
+pub fn params_for_scale(w: usize, h: usize, scale: f32, kind: ImageKind, sun: bool, method: Option<Method>, anti_ringing: Option<f32>) -> Option<ResizeParams> {
+    let (width, height) = output_size(w, h, scale);
+    if (width, height) == (w, h) {
+        return None;
+    }
+    let (method, anti_ringing, _) = chosen_method(kind, sun, method, anti_ringing);
+    Some(ResizeParams { width, height, method, anti_ringing })
+}
+
 /// One output position: the input pixels involved and their weights.
 struct Taps {
     start: usize,

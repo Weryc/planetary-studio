@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the Linux x86_64 packages: a tar.gz (binary, .desktop, icon) and an AppImage.
+# Builds the Linux x86_64 packages: a tar.gz (binary, ps-cli, .desktop, icon) and an AppImage
+# (the application only).
 # Runs on Linux (GitHub Actions, ubuntu-22.04 for an old enough glibc); from macOS there is no
 # simple cross-compiler for it.
 #
@@ -16,10 +17,11 @@ OUT="$ROOT/target/linux"
 NAME="PlanetaryStudio-$VERSION-linux-x86_64"
 
 echo "==> cargo build --release"
-cargo build --release -p ps-app
+cargo build --release -p ps-app -p ps-cli
 
 rm -rf "$OUT" && mkdir -p "$OUT/$NAME"
 cp target/release/ps-app "$OUT/$NAME/planetary-studio"
+cp target/release/ps-cli "$OUT/$NAME/ps-cli"
 cp packaging/linux/planetary-studio.desktop "$OUT/$NAME/"
 cp packaging/icon_256.png "$OUT/$NAME/planetary-studio.png"
 cp LICENSE.md "$OUT/$NAME/"
