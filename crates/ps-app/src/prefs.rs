@@ -267,22 +267,7 @@ impl Group {
 /// Processing order: sharpen, clean, then tone and colour, then local work.
 pub const GROUP_ORDER: [Group; 5] = [Group::Sharpness, Group::Noise, Group::Tone, Group::Color, Group::Regions];
 
-/// Whether a module makes sense for this image.
-pub fn relevant(stage: Stage, kind: ImageKind, mono: bool) -> bool {
-    match stage {
-        Stage::Align | Stage::Color => !mono,
-        // Jupiter's or Mars's disk, Saturn: needs the subject to be known too (see `Preferences::subject`).
-        Stage::PhotoColor => !mono && matches!(kind, ImageKind::Planet | ImageKind::Saturn),
-        Stage::Mineral => !mono && matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
-        // Solar frames are full disks or close-ups.
-        Stage::SunColor => matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
-        // A whole disk, or one running off the frame (taken for a close-up).
-        Stage::Prominence => matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
-        Stage::Rings => kind == ImageKind::Saturn,
-        Stage::Moons => matches!(kind, ImageKind::Planet | ImageKind::Saturn),
-        _ => true,
-    }
-}
+pub use ps_core::develop::relevant;
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -399,9 +384,8 @@ impl Preferences {
 
     /// Shown in the panel for this image: not hidden and, if adapting, relevant.
     fn shown(&self, stage: Stage, kind: ImageKind, mono: bool) -> bool {
-        // Only for a colour picture of a subject with references (Jupiter, Saturn, Mars), whatever
-        // the "adapt to the image" setting says.
-        if stage == Stage::PhotoColor && (mono || self.subject.is_none_or(|b| ps_core::photocolor::Reference::for_body(b).is_empty())) {
+        // Modules tied to a subject, whatever the "adapt to the image" setting says.
+        if !ps_core::develop::subject_allows(stage, mono, self.subject) {
             return false;
         }
         // The disk + prominences composite only for the Sun, whatever "adapt to the image" says.
@@ -449,41 +433,7 @@ impl Preferences {
     pub fn effective(&self, p: &Pipeline, kind: ImageKind, mono: bool) -> Pipeline {
         let mut p = p.clone();
         for m in self.modules.iter().filter(|m| !self.shown(m.stage, kind, mono)) {
-            match m.stage {
-                Stage::Align => p.align.enabled = false,
-                Stage::Bxt => p.bxt.enabled = false,
-                Stage::Deconv => p.deconv.enabled = false,
-                Stage::Denoise => {
-                    p.denoise.enabled = false;
-                    p.layers.iter_mut().for_each(|l| l.denoise.enabled = false);
-                }
-                Stage::Wavelet => {
-                    p.wavelet.enabled = false;
-                    p.layers.iter_mut().for_each(|l| l.wavelet.enabled = false);
-                }
-                Stage::Smart => p.smart.enabled = false,
-                Stage::Contrast => {
-                    p.contrast.enabled = false;
-                    p.layers.iter_mut().for_each(|l| l.contrast.enabled = false);
-                }
-                Stage::Tone => {
-                    p.tone.enabled = false;
-                    p.layers.iter_mut().for_each(|l| l.tone.enabled = false);
-                }
-                Stage::Curves => p.curves.enabled = false,
-                Stage::Color => {
-                    p.color.enabled = false;
-                    p.layers.iter_mut().for_each(|l| l.color.enabled = false);
-                }
-                Stage::Layers => p.layers.iter_mut().for_each(|l| l.enabled = false),
-                Stage::PhotoColor => p.photocolor.enabled = false,
-                Stage::Mineral => p.mineral.enabled = false,
-                Stage::SunColor => p.suncolor.enabled = false,
-                Stage::Prominence => p.prominence.enabled = false,
-                Stage::Dering => p.dering.enabled = false,
-                // Listed among the masks, not as modules (see `upgraded`).
-                Stage::Rings | Stage::Moons => {}
-            }
+            ps_core::develop::switch_off(&mut p, m.stage);
         }
         p
     }
@@ -682,7 +632,7 @@ fn first_lines(text: &str) -> String {
 }
 
 fn free_scales() -> ps_core::wavelet::ScaleMode {
-    ps_core::wavelet::ScaleMode::Free
+    ps_core::develop::DEFAULT_SCALES
 }
 
 fn default_keywords() -> Vec<crate::naming::NameKeyword> {

@@ -152,6 +152,44 @@ pub fn fit_time(img: &Image, body: Body, when: &Moment, orientation: Orientation
     fit_time_with(img, body, when, orientation, window_min, true)
 }
 
+/// Where the automatic fit on the moons searches for a capture time: the time to start from,
+/// the minutes searched either side and whether only the day was known (a name that gives only
+/// the day reads as midnight: the capture may be at any hour of it, so the search starts from
+/// noon and covers the whole day).
+pub fn fit_window(when: &Moment) -> (Moment, f64, bool) {
+    let day_only = when.hour == 0 && when.minute == 0 && when.second == 0.0;
+    if day_only { (Moment { hour: 12, ..*when }, 720.0, true) } else { (*when, 180.0, false) }
+}
+
+/// Whether a fit that started by itself is to be applied: it only acts when the moons agree,
+/// all of them or at least two (always two when only the day was known).
+pub fn fit_agrees(fit: &TimeFit, day_only: bool) -> bool {
+    fit.matched >= 2.min(fit.total) && (!day_only || fit.matched >= 2)
+}
+
+/// The turn (mirror, degrees clockwise) that puts north up, when it is worth making.
+pub fn upright_turn(orientation: Orientation) -> Option<(bool, f32)> {
+    let (mirror, degrees) = orientation.upright();
+    let turn = degrees.rem_euclid(360.0);
+    (mirror || turn.min(360.0 - turn) >= 0.5).then_some((mirror, degrees))
+}
+
+/// The whole automatic fit the application runs on a picture of Jupiter or Saturn opened
+/// pre-processed: identification, then time, turn and moons' distances fitted to the moons
+/// found. `None` when there are no moons to go by or they don't agree.
+pub fn auto_fit(img: &Image, body: Body, when: &Moment) -> Option<TimeFit> {
+    if !matches!(body, Body::Jupiter | Body::Saturn) {
+        return None;
+    }
+    let found = identify(img, body, when, None);
+    let orientation = found.orientation?;
+    if !found.labels.iter().any(|l| matches!(l.kind, LabelKind::MoonFound | LabelKind::MoonPredicted)) {
+        return None;
+    }
+    let (from, window, day_only) = fit_window(when);
+    fit_time_with(img, body, &from, orientation, window, true).filter(|f| fit_agrees(f, day_only))
+}
+
 /// As [`fit_time`]; with `fit_orientation` off only the time moves and the turn and distances
 /// stay as given.
 pub fn fit_time_with(img: &Image, body: Body, when: &Moment, orientation: Orientation, window_min: f64, fit_orientation: bool) -> Option<TimeFit> {

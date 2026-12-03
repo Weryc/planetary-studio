@@ -1,0 +1,10 @@
+[package]
+name = "ps-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ps-core = { version = "1.0.0", path = "../ps-core" }
+ps-io = { version = "1.0.0", path = "../ps-io" }
+serde_json = "1.0.154"

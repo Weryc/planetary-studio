@@ -9,7 +9,7 @@ use eframe::egui::{self, ColorImage, RichText, Stroke, TextureHandle, TextureOpt
 use ps_core::Image;
 use ps_core::analysis::{Analysis, ImageKind};
 use ps_core::capture::Body;
-use ps_core::pipeline::{Aux, Pipeline, Processor, next_generation};
+use ps_core::pipeline::Pipeline;
 use ps_core::preset::AutoStrength;
 use ps_core::tr;
 use ps_core::wavelet::ScaleMode;
@@ -50,9 +50,7 @@ impl Dialog {
         let (ctx, side) = (ctx.clone(), ctx.input(|i| i.max_texture_side));
         std::thread::spawn(move || {
             let p = pipeline(kind, &analysis, &source, body, AutoStrength::Normal, scales);
-            let masks = ps_core::pipeline::masks_for(&p, &source);
-            let aux = Aux { masks: &masks, ..Default::default() };
-            let out = Processor::default().run(Arc::clone(&source), next_generation(), &p, &aux, &|| false, &|_, _| {});
+            let out = ps_core::develop::run(Arc::clone(&source), &p, None, &|| false);
             tx.send(out.map(|o| (crate::worker::display_image(&source, side), crate::worker::display_image(&o.image, side)))).ok();
             ctx.request_repaint();
         });

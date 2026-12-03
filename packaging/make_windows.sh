@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the Windows x64 package: a zip with the portable executable.
+# Builds the Windows x64 package: a zip with the portable executable and the command line
+# tool (ps-cli.exe).
 #
 # - On a Windows machine (GitHub Actions, Git Bash) it builds natively with the MSVC toolchain.
 # - From macOS or Linux it cross-compiles with MinGW:
@@ -22,13 +23,14 @@ OUT="$ROOT/target/windows"
 STAGE="$OUT/Planetary Studio"
 
 echo "==> cargo build --release --target $TARGET"
-cargo build --release -p ps-app --target "$TARGET"
+cargo build --release -p ps-app -p ps-cli --target "$TARGET"
 
 rm -rf "$STAGE" && mkdir -p "$STAGE"
 cp "target/$TARGET/release/ps-app.exe" "$STAGE/Planetary Studio.exe"
+cp "target/$TARGET/release/ps-cli.exe" "$STAGE/ps-cli.exe"
 if [ "$NATIVE" = 0 ]; then
     # The symbol table names the build folder (import libraries): not needed to run, left out.
-    x86_64-w64-mingw32-strip "$STAGE/Planetary Studio.exe"
+    x86_64-w64-mingw32-strip "$STAGE/Planetary Studio.exe" "$STAGE/ps-cli.exe"
 fi
 
 ZIP="$OUT/PlanetaryStudio-$VERSION-windows-x64.zip"
