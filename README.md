@@ -107,7 +107,8 @@ Open several overlapping panels together: they are aligned, brought to the same 
 **Workflow**
 - **Equipment setups**: telescope, camera, Barlow and filter saved under a name, with a favourite for new images.
 - **Comparisons**: before/after, split view, preview on a region (ROI).
-- **Formats**: opens TIFF, FITS, PNG and JPEG; exports 16-bit TIFF and PNG and 8-bit JPEG, with resizing.
+- **Formats**: opens TIFF, FITS, PNG and JPEG; exports TIFF (16-bit or 32-bit float), 32-bit float FITS, 16-bit PNG and 8-bit JPEG, with resizing.
+- **For your archive and WinJUPOS**: FITS, TIFF and PNG files carry the capture time (UT), object, equipment, filter, scale and observer, as far as they are known; optionally the file gets a WinJUPOS-style name (`2026-09-19-2215_4-Mario-RGB`).
 - **GPU acceleration** (Metal, DirectX 12, Vulkan) with automatic fallback to the processor.
 - Optional bridge to **BlurXTerminator** (command-line version).
 - Interface in English and Italian.

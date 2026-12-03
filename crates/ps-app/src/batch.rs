@@ -2,6 +2,7 @@
 //! is opened, analysed (subject from the name, the log or the pixels), given the settings and
 //! saved, one after the other in the background, with progress and a way to stop.
 
+use crate::export_info::Shot;
 use crate::instrument::CaptureState;
 use eframe::egui;
 use ps_core::analysis::analyze;
@@ -28,6 +29,10 @@ pub struct Job {
     pub dir: PathBuf,
     pub extension: String,
     pub suffix: String,
+    /// TIFF a 32 bit, nome WinJUPOS e osservatore, come nell'esportazione rapida.
+    pub float_tiff: bool,
+    pub winjupos: bool,
+    pub observer: String,
     pub mode: Mode,
     pub strength: AutoStrength,
     pub scales: ScaleMode,
@@ -88,9 +93,13 @@ fn process(path: &Path, job: &Job, cancel: &AtomicBool) -> Result<Option<PathBuf
     let Some(out) = Processor::default().run(source, next_generation(), &pipeline, &aux, &|| cancel.load(Ordering::Relaxed), &|_, _| {}) else {
         return Ok(None);
     };
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-    let target = free_name(&job.dir, stem, &job.suffix, &job.extension);
-    ps_io::save(&target, &out.image).map_err(|e| e.to_string())?;
+    let shot = Shot { capture: &capture, setup: &setup, chosen_time: None, chosen_body: None, mono: out.image.is_mono() };
+    let target = match shot.winjupos_name(&job.observer).filter(|_| job.winjupos) {
+        Some(name) => free_name(&job.dir, &name, "", &job.extension),
+        None => free_name(&job.dir, path.file_stem().and_then(|s| s.to_str()).unwrap_or("image"), &job.suffix, &job.extension),
+    };
+    let options = ps_io::SaveOptions { float_tiff: job.float_tiff, metadata: Some(shot.metadata(&job.observer)) };
+    ps_io::save_with(&target, &out.image, &options).map_err(|e| e.to_string())?;
     Ok(Some(target))
 }
 

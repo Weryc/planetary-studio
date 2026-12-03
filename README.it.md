@@ -107,7 +107,8 @@ Apri insieme più pannelli sovrapposti: vengono allineati, portati alla stessa l
 **Flusso di lavoro**
 - **Configurazioni dello strumento**: telescopio, camera, Barlow e filtro salvati con un nome, con un preferito per le nuove immagini.
 - **Confronti**: prima/dopo, vista divisa, anteprima su una regione (ROI).
-- **Formati**: apre TIFF, FITS, PNG e JPEG; esporta TIFF e PNG a 16 bit e JPEG a 8 bit, con ridimensionamento.
+- **Formati**: apre TIFF, FITS, PNG e JPEG; esporta TIFF (16 bit, o 32 bit in virgola mobile), FITS a 32 bit, PNG a 16 bit e JPEG a 8 bit, con ridimensionamento.
+- **Per l'archivio e WinJUPOS**: nei file FITS, TIFF e PNG vanno ora della ripresa (UT), oggetto, strumento, filtro, scala e osservatore, per quel che è noto; a scelta il nome prende la forma di WinJUPOS (`2026-09-19-2215_4-Mario-RGB`).
 - **Accelerazione GPU** (Metal, DirectX 12, Vulkan) con ritorno automatico al processore.
 - Ponte facoltativo con **BlurXTerminator** (versione a riga di comando).
 - Interfaccia in italiano e inglese.

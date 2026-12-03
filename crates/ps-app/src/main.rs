@@ -10,6 +10,7 @@ mod crash;
 mod choose_ui;
 mod derotation_ui;
 mod dialog;
+mod export_info;
 mod identify_ui;
 mod instrument;
 mod mono_rgb_ui;

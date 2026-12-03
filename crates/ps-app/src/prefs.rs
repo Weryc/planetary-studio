@@ -128,6 +128,12 @@ pub struct Preferences {
     /// Keywords added to exported files' names.
     #[serde(default = "default_keywords")]
     pub export_keywords: Vec<crate::naming::NameKeyword>,
+    /// TIFF in virgola mobile a 32 bit invece che a 16 bit (stessa estensione).
+    #[serde(default)]
+    pub export_tiff_float: bool,
+    /// Nome dei file esportati nello stile di WinJUPOS, quando l'ora della ripresa è nota.
+    #[serde(default)]
+    pub export_winjupos: bool,
     /// How the levels and curves histograms are drawn.
     /// (Renamed so that settings saved while grey was the default start in colour.)
     #[serde(rename = "histogram_colour_mode")]
@@ -318,6 +324,8 @@ impl Default for Preferences {
             last_export_dir: None,
             export_suffix: "_ps".into(),
             export_keywords: default_keywords(),
+            export_tiff_float: false,
+            export_winjupos: false,
             saved_setups: Vec::new(),
             favorite_setup: None,
             profile: Profile::default(),
@@ -537,7 +545,7 @@ impl SettingsWindow {
                 toggle_row(ui, &mut prefs.identify_tab_on_open, tl("Apri subito la scheda «Identifica e annota» se conosco oggetto e data"));
                 ui.add_space(theme::space::L);
                 section(ui, tl("I TUOI DATI"));
-                note(ui, tl("Compaiono nelle annotazioni stampate sull'immagine, quando i campi della scheda «Identifica e annota» sono vuoti."));
+                note(ui, tl("Compaiono nelle annotazioni stampate sull'immagine, quando i campi della scheda «Identifica e annota» sono vuoti. Il nome va anche nei metadati e nel nome WinJUPOS dei file esportati."));
                 for (label, value, hint) in [
                     (tl("Nome"), &mut prefs.profile.author, tl("Nome e cognome")),
                     (tl("Luogo"), &mut prefs.profile.location, tl("Città, paese")),

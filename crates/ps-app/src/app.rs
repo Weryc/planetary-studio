@@ -889,7 +889,10 @@ impl PlanetaryStudio {
                         d.dir = Some(p);
                     }
                 });
-                ui.label(RichText::new(tr!("Formato {} e suffisso «{}», come l'esportazione rapida; i file esistenti non vengono sovrascritti.", "Format {} and suffix “{}”, as in quick export; existing files are never overwritten.", self.prefs.export_format, self.prefs.export_suffix)).small().color(TEXT_WEAK));
+                ui.label(RichText::new(tr!("Formato {} e suffisso «{}», come l'esportazione rapida; i file esistenti non vengono sovrascritti.", "Format {} and suffix “{}”, as in quick export; existing files are never overwritten.", crate::export_info::format_label(&self.prefs), self.prefs.export_suffix)).small().color(TEXT_WEAK));
+                if self.prefs.export_winjupos {
+                    ui.label(RichText::new(tl("Le riprese con l'ora nota prendono il nome WinJUPOS, senza suffisso.")).small().color(TEXT_WEAK));
+                }
                 ui.add_space(theme::space::M);
                 ui.horizontal(|ui| {
                     if ui.add_enabled(d.dir.is_some(), egui::Button::new(tl("Avvia"))).clicked() {
@@ -907,6 +910,9 @@ impl PlanetaryStudio {
                 dir: d.dir.expect("start needs a folder"),
                 extension: self.prefs.export_format.clone(),
                 suffix: self.prefs.export_suffix.clone(),
+                float_tiff: self.prefs.export_tiff_float,
+                winjupos: self.prefs.export_winjupos,
+                observer: crate::export_info::observer(&self.prefs).to_string(),
                 mode: d.mode,
                 strength: self.prefs.auto_strength,
                 scales: self.prefs.wavelet_scales,
@@ -961,12 +967,22 @@ impl PlanetaryStudio {
     /// Name of exported files (without extension): the base name and the chosen keywords.
     fn export_stem(&self) -> String {
         let Some(doc) = &self.document else { return tl("immagine").into() };
+        if self.prefs.export_winjupos
+            && let Some(name) = self.shot(doc).winjupos_name(crate::export_info::observer(&self.prefs))
+        {
+            return name;
+        }
         let mut modules: Vec<&'static str> = Stage::ALL.into_iter().filter(|&s| self.stage_active(s)).map(crate::naming::module_tag).collect();
         if self.resize_params().is_some() {
             modules.push(if self.prefs.resize.scale >= 1.0 { tl("ingrandita") } else { tl("ridotta") });
         }
         let source = crate::naming::NameSource { base: &doc.export_name, original: &doc.path, kind: doc.kind, modules, suffix: &self.prefs.export_suffix };
         crate::naming::stem(&source, &self.prefs.export_keywords)
+    }
+
+    /// La ripresa dell'immagine aperta, per i metadati e il nome dei file esportati.
+    fn shot<'a>(&self, doc: &'a Document) -> crate::export_info::Shot<'a> {
+        crate::export_info::Shot { capture: &doc.capture, setup: &doc.setup, chosen_time: self.identify.chosen_time(), chosen_body: self.identify.chosen_body(), mono: doc.source.is_mono() }
     }
 
     /// "Esporta come…": pick the file; its format becomes the one quick export uses.
@@ -979,13 +995,19 @@ impl PlanetaryStudio {
         // Beside the image, unless the last export of an image from this same folder went elsewhere.
         let image_dir = doc.path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let start = self.prefs.last_export_dir.as_ref().filter(|(from, to)| *from == image_dir && to.is_dir()).map_or(image_dir.clone(), |(_, to)| to.clone());
+        // La finestra di sistema non dice quale filtro è stato scelto: fra TIFF a 16 e a 32 bit
+        // decide la scheda Esporta, e il filtro lo dice. Per primo il formato attuale.
+        let tiff = if self.prefs.export_tiff_float { tl("TIFF 32 bit float") } else { tl("TIFF 16 bit") };
+        let mut filters: [(&str, &[&str]); 4] = [(tiff, &["tif", "tiff"]), (tl("FITS 32 bit"), &["fits", "fit", "fts"]), (tl("PNG 16 bit"), &["png"]), ("JPEG", &["jpg", "jpeg"])];
+        filters.sort_by_key(|(_, extensions)| !extensions.contains(&self.prefs.export_format.as_str()));
         let picked = crate::dialog::FileDialog::new()
             .set_title(tl("Esporta immagine elaborata"))
             .set_directory(&start)
             .set_file_name(format!("{stem}.{}", self.prefs.export_format))
-            .add_filter(tl("TIFF 16 bit"), &["tif", "tiff"])
-            .add_filter(tl("PNG 16 bit"), &["png"])
-            .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter(filters[0].0, filters[0].1)
+            .add_filter(filters[1].0, filters[1].1)
+            .add_filter(filters[2].0, filters[2].1)
+            .add_filter(filters[3].0, filters[3].1)
             .save_file();
         let Some(path) = picked else { return };
         if let Some(to) = path.parent() {
@@ -1094,6 +1116,8 @@ impl PlanetaryStudio {
         }
         let resize = self.resize_params();
         let Some(doc) = &self.document else { return };
+        let metadata = self.shot(doc).metadata(crate::export_info::observer(&self.prefs));
+        let mut options = crate::export_info::save_options(&self.prefs, metadata);
         self.exporting = Some(self.pipeline.clone());
         let overlay = doc.overlay();
         let pipeline = self.processed_pipeline(doc);
@@ -1115,10 +1139,15 @@ impl PlanetaryStudio {
                 out.expect("never cancelled").image
             });
             let image = match &resize {
-                Some(r) => Arc::new(ps_core::resample::resize(&image, r)),
+                Some(r) => {
+                    let resized = ps_core::resample::resize(&image, r);
+                    let factor = resized.width() as f32 / image.width() as f32;
+                    options.metadata = options.metadata.map(|m| m.enlarged(factor));
+                    Arc::new(resized)
+                }
                 None => image,
             };
-            let event = match ps_io::save(&path, &image) {
+            let event = match ps_io::save_with(&path, &image, &options) {
                 Ok(()) => Event::Exported { path, elapsed: start.elapsed() },
                 Err(e) => Event::Failed(tr!("Esportazione fallita: {e}", "Export failed: {e}")),
             };
@@ -2861,6 +2890,8 @@ impl PlanetaryStudio {
         let last_export = self.last_export.clone();
         // Only the export tab shows the name (building it may read the file's date).
         let export_stem = if self.prefs.current_area == prefs_group::Group::Export.name() { self.export_stem() } else { String::new() };
+        let time_known = self.document.as_ref().is_some_and(|d| self.shot(d).precise_time().is_some());
+        let observer_known = !crate::export_info::observer(&self.prefs).is_empty();
         let resize_image = self.document.as_ref().map(|d| self.full_output.as_ref().filter(|o| o.source_gen == d.source_gen && o.image.width() == d.source.width()).map_or_else(|| Arc::clone(&d.source), |o| Arc::clone(&o.image)));
         let Self { document, pipeline, prefs, psf_preview, psf_note, timings, warnings, selected_layer, show_mask, layer_tool, brush, mask_thumbs, side_width, show_ringing, smart_view, smart_legend, smart_compare, resize_preview, identify, last_output, .. } = self;
         let tone_histogram = last_output.as_ref().map(|o| &o.tone_histogram);
@@ -2920,8 +2951,9 @@ impl PlanetaryStudio {
                 let centre = doc.analysis.disk.as_ref().map_or((doc.source.width() as f32 / 2.0, doc.source.height() as f32 / 2.0), |d| (d.cx, d.cy));
                 let view = crate::resize_ui::ResizeView { kind: doc.kind, sun, image: resize_image.clone(), centre, preview: resize_preview };
                 let resize = &mut prefs.resize;
-                let mut name = panels::ExportName { base: &mut doc.export_name, keywords: &mut prefs.export_keywords, suffix: &mut prefs.export_suffix, stem: &export_stem };
-                panels::export_body(ui, &mut prefs.export_format, &mut name, &doc.path, mono, last_export.as_deref(), &mut actions, |ui| crate::resize_ui::resize_body(ui, resize, view));
+                let mut name = panels::ExportName { base: &mut doc.export_name, keywords: &mut prefs.export_keywords, suffix: &mut prefs.export_suffix, winjupos: &mut prefs.export_winjupos, time_known, observer_known, stem: &export_stem };
+                let format = panels::ExportFormat { extension: &mut prefs.export_format, float_tiff: &mut prefs.export_tiff_float };
+                panels::export_body(ui, format, &mut name, &doc.path, mono, last_export.as_deref(), &mut actions, |ui| crate::resize_ui::resize_body(ui, resize, view));
             }
             for (_, stages) in layout.into_iter().filter(|(g, _)| Some(*g) == area) {
                 let stages_in_group = stages.clone();

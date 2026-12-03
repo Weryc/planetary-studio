@@ -1,6 +1,10 @@
-//! Image import/export. TIFF, PNG and JPEG go through the `image` crate; FITS is read in-house.
+//! Image import/export. TIFF, PNG and JPEG go through the `image` crate (float and tagged TIFF
+//! through `tiff`); FITS is read and written in-house.
 
+mod meta;
 pub mod video;
+
+pub use meta::{Metadata, SOFTWARE};
 
 use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, Rgb};
 use ps_core::Image;
@@ -26,6 +30,9 @@ pub fn load(path: &Path) -> Result<Image, IoError> {
     if is_fits(path, &bytes) {
         return ps_core::fits::read(&bytes, ps_core::fits::Scaling::Normalise).map_err(IoError::Malformed);
     }
+    if let Some(img) = float_grey_tiff(&bytes) {
+        return Ok(img);
+    }
     let dynamic = image::load_from_memory(&bytes)?;
     Ok(from_dynamic(dynamic))
 }
@@ -33,6 +40,35 @@ pub fn load(path: &Path) -> Result<Image, IoError> {
 fn is_fits(path: &Path, bytes: &[u8]) -> bool {
     let ext = extension(path);
     matches!(ext.as_str(), "fit" | "fits" | "fts") || bytes.starts_with(b"SIMPLE  =")
+}
+
+/// Un TIFF in scala di grigi in virgola mobile, che il crate `image` non sa leggere (quello a
+/// colori sì). `None` per ogni altro file, o se la lettura non riesce: ci prova poi `image`, che
+/// dà l'errore.
+fn float_grey_tiff(bytes: &[u8]) -> Option<Image> {
+    use tiff::decoder::{Decoder, DecodingResult, Limits};
+    if !(bytes.starts_with(b"II") || bytes.starts_with(b"MM")) {
+        return None;
+    }
+    let mut decoder = Decoder::new(std::io::Cursor::new(bytes)).ok()?;
+    if !matches!(decoder.colortype().ok()?, tiff::ColorType::Gray(32 | 64)) {
+        return None;
+    }
+    let (w, h) = decoder.dimensions().ok()?;
+    // Un'intestazione assurda non deve far allocare senza limite.
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = 1 << 31;
+    limits.intermediate_buffer_size = 1 << 31;
+    let mut decoder = decoder.with_limits(limits);
+    let plane: Vec<f32> = match decoder.read_image().ok()? {
+        DecodingResult::F32(v) => v,
+        DecodingResult::F64(v) => v.into_iter().map(|x| x as f32).collect(),
+        _ => return None,
+    };
+    if plane.len() != w as usize * h as usize {
+        return None;
+    }
+    Some(Image::new(w as usize, h as usize, ps_core::fits::normalise_float_planes(vec![plane]), 32))
 }
 
 fn from_dynamic(img: DynamicImage) -> Image {
@@ -73,10 +109,37 @@ fn planes_of<T: Copy + Sync>(raw: &[T], channels: usize, unit: impl Fn(T) -> f32
     (0..channels).map(|k| (0..n).into_par_iter().map(|i| unit(raw[i * channels + k])).collect()).collect()
 }
 
-/// Save according to the file extension. PNG and TIFF are written at 16 bit, JPEG at 8 bit.
+/// Extensions written as FITS.
+const FITS_EXTENSIONS: &[&str] = &["fit", "fits", "fts"];
+
+/// Come scrivere un file, oltre a quel che dice la sua estensione.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SaveOptions {
+    /// TIFF in virgola mobile a 32 bit invece che a 16 bit interi.
+    pub float_tiff: bool,
+    /// Da scrivere nel file (FITS, TIFF, PNG; il JPEG resta senza). `None`: niente.
+    pub metadata: Option<Metadata>,
+}
+
+/// Save according to the file extension. PNG and TIFF are written at 16 bit, JPEG at 8 bit, FITS
+/// at 32 bit floating point.
 pub fn save(path: &Path, img: &Image) -> Result<(), IoError> {
+    save_with(path, img, &SaveOptions::default())
+}
+
+/// [`save`] con il TIFF a 32 bit e i metadati, se richiesti.
+pub fn save_with(path: &Path, img: &Image, options: &SaveOptions) -> Result<(), IoError> {
+    let metadata = options.metadata.as_ref();
+    if FITS_EXTENSIONS.contains(&extension(path).as_str()) {
+        let cards = metadata.map(Metadata::fits_cards).unwrap_or_default();
+        return replacing(path, |temp| Ok(std::fs::write(temp, ps_core::fits::write(img, &cards))?));
+    }
     let (w, h) = (img.width() as u32, img.height() as u32);
     let format = ImageFormat::from_path(path)?;
+    if format == ImageFormat::Tiff && (options.float_tiff || metadata.is_some()) {
+        let tags = metadata.map(Metadata::tiff_tags).unwrap_or_default();
+        return replacing(path, |temp| write_tiff(temp, img, options.float_tiff, &tags));
+    }
     let dynamic = match format {
         ImageFormat::Png | ImageFormat::Tiff => {
             let data = img.to_interleaved_u16();
@@ -92,11 +155,59 @@ pub fn save(path: &Path, img: &Image) -> Result<(), IoError> {
         }
         other => return Err(IoError::Unsupported(format!("export to {other:?}"))),
     };
-    // Written beside the target and renamed over it: a failure half-way (disk full, power cut)
-    // leaves any existing file intact instead of a truncated one.
+    replacing(path, |temp| match metadata {
+        Some(m) if format == ImageFormat::Png => {
+            let mut png = std::io::Cursor::new(Vec::new());
+            dynamic.write_to(&mut png, format)?;
+            Ok(std::fs::write(temp, m.add_to_png(png.get_ref()))?)
+        }
+        _ => Ok(dynamic.save_with_format(temp, format)?),
+    })
+}
+
+/// Un TIFF non compresso, a 16 bit interi o a 32 in virgola mobile, con i campi di testo `tags`.
+fn write_tiff(path: &Path, img: &Image, float: bool, tags: &[(tiff::tags::Tag, String)]) -> Result<(), IoError> {
+    use tiff::encoder::colortype::{ColorType, Gray16, Gray32Float, RGB16, RGB32Float};
+    use tiff::encoder::{TiffEncoder, TiffValue};
+
+    fn write<C: ColorType>(path: &Path, size: (u32, u32), data: &[C::Inner], tags: &[(tiff::tags::Tag, String)]) -> Result<(), IoError>
+    where
+        [C::Inner]: TiffValue,
+    {
+        use std::io::Write;
+        let fail = |e: tiff::TiffError| match e {
+            tiff::TiffError::IoError(e) => IoError::Io(e),
+            other => IoError::Unsupported(format!("TIFF: {other}")),
+        };
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut encoder = TiffEncoder::new(&mut file).map_err(fail)?;
+        let mut image = encoder.new_image::<C>(size.0, size.1).map_err(fail)?;
+        for (tag, value) in tags {
+            image.encoder().write_tag(*tag, value.as_str()).map_err(fail)?;
+        }
+        image.write_data(data).map_err(fail)?;
+        // Un errore nell'ultimo blocco (disco pieno) non deve andare perso alla chiusura.
+        Ok(file.flush()?)
+    }
+
+    let size = (img.width() as u32, img.height() as u32);
+    if !float {
+        let data = img.to_interleaved_u16();
+        return if img.is_mono() { write::<Gray16>(path, size, &data, tags) } else { write::<RGB16>(path, size, &data, tags) };
+    }
+    // Stesso campo 0‥1 degli altri formati.
+    let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let n = img.width() * img.height();
+    let data: Vec<f32> = (0..n).flat_map(|i| img.channels().iter().map(move |c| unit(c[i]))).collect();
+    if img.is_mono() { write::<Gray32Float>(path, size, &data, tags) } else { write::<RGB32Float>(path, size, &data, tags) }
+}
+
+/// Written beside the target and renamed over it: a failure half-way (disk full, power cut)
+/// leaves any existing file intact instead of a truncated one.
+fn replacing(path: &Path, write: impl FnOnce(&Path) -> Result<(), IoError>) -> Result<(), IoError> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let temp = path.with_file_name(format!(".{name}.part"));
-    let written = dynamic.save_with_format(&temp, format).map_err(IoError::from).and_then(|()| std::fs::rename(&temp, path).map_err(IoError::from));
+    let written = write(&temp).and_then(|()| Ok(std::fs::rename(&temp, path)?));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -191,5 +302,152 @@ mod tests_conversione {
             assert_eq!((new.width(), new.height(), new.source_bit_depth), (old.width(), old.height(), old.source_bit_depth));
             assert_eq!(new.channels(), old.channels());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_esportazione {
+    use super::*;
+    use ps_core::capture::{self, Body, Moment};
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ps_io_export_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    /// Campioni che a 16 bit non si potrebbero scrivere esattamente.
+    fn picture(planes: usize) -> Image {
+        let (w, h) = (31, 17);
+        let channels = (0..planes).map(|c| (0..w * h).map(|i| (i * planes + c) as f32 / (w * h * planes) as f32 + 1.0e-7).collect()).collect();
+        Image::new(w, h, channels, 16)
+    }
+
+    fn metadata() -> Metadata {
+        Metadata {
+            time: Some(Moment { year: 2026, month: 9, day: 19, hour: 22, minute: 15, second: 24.0 }),
+            object: Some("Jupiter".into()),
+            telescope: Some("Newton 150/750".into()),
+            instrument: Some("ZWO ASI462MC".into()),
+            filter: Some("RGB".into()),
+            observer: Some("Niccolò".into()),
+            focal_mm: Some(1875.0),
+            aperture_mm: Some(150.0),
+            pixel_um: Some(2.9),
+            arcsec_per_px: Some(0.319),
+        }
+    }
+
+    #[test]
+    fn fits_and_float_tiff_keep_every_sample() {
+        for planes in [1, 3] {
+            let img = picture(planes);
+            for (name, float_tiff) in [("exact.fits", false), ("exact.fit", false), ("exact.tif", true)] {
+                for metadata in [None, Some(metadata())] {
+                    let path = temp(&format!("{planes}-{}-{name}", metadata.is_some()));
+                    save_with(&path, &img, &SaveOptions { float_tiff, metadata }).unwrap();
+                    let back = load(&path).unwrap();
+                    let _ = std::fs::remove_file(&path);
+                    assert_eq!((back.width(), back.height(), back.source_bit_depth), (31, 17, 32), "{name}");
+                    assert_eq!(back.channels(), img.channels(), "{name}");
+                }
+            }
+        }
+        // Anche `save`, senza opzioni, scrive il FITS.
+        let path = temp("plain.fits");
+        save(&path, &picture(1)).unwrap();
+        assert_eq!(load(&path).unwrap().channels(), picture(1).channels());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sixteen_bit_pixels_do_not_depend_on_the_metadata() {
+        for planes in [1, 3] {
+            for name in ["m.tif", "m.png", "m.jpg"] {
+                let (plain, tagged) = (temp(&format!("{planes}-plain-{name}")), temp(&format!("{planes}-tagged-{name}")));
+                save(&plain, &picture(planes)).unwrap();
+                save_with(&tagged, &picture(planes), &SaveOptions { float_tiff: false, metadata: Some(metadata()) }).unwrap();
+                let (a, b) = (load(&plain).unwrap(), load(&tagged).unwrap());
+                let _ = (std::fs::remove_file(&plain), std::fs::remove_file(&tagged));
+                assert_eq!(a.source_bit_depth, b.source_bit_depth, "{name}");
+                assert_eq!(a.channels(), b.channels(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn fits_header_holds_the_metadata_and_is_read_back() {
+        let path = temp("meta.fits");
+        save_with(&path, &picture(3), &SaveOptions { float_tiff: false, metadata: Some(metadata()) }).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let header = String::from_utf8_lossy(&bytes[..2880]).into_owned();
+        let value = |key: &str| {
+            let card = header.as_bytes().chunks(80).map(|c| std::str::from_utf8(c).unwrap()).find(|c| c.starts_with(&format!("{key:<8}= ")));
+            ps_core::fits::string_value(&card.unwrap_or_else(|| panic!("manca {key}"))[10..])
+        };
+        assert_eq!(value("DATE-OBS"), "2026-09-19T22:15:24");
+        assert_eq!(value("TIMESYS"), "UTC");
+        assert_eq!(value("OBJECT"), "Jupiter");
+        assert_eq!(value("TELESCOP"), "Newton 150/750");
+        assert_eq!(value("INSTRUME"), "ZWO ASI462MC");
+        assert_eq!(value("FILTER"), "RGB");
+        assert_eq!(value("OBSERVER"), "Niccolo");
+        assert_eq!(value("FOCALLEN"), "1875.0");
+        assert_eq!(value("APERTURE"), "150.0");
+        assert_eq!(value("XPIXSZ"), "2.9");
+        assert_eq!(value("SCALE"), "0.319");
+        assert_eq!(value("SWCREATE"), SOFTWARE);
+        assert_eq!(value("CREATOR"), SOFTWARE);
+        // Riaprendo il file, l'app ritrova da sé i dati della ripresa.
+        let info = capture::from_header(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(info.body, Some(Body::Jupiter));
+        assert_eq!(info.time, metadata().time);
+        assert_eq!(info.telescope.as_deref(), Some("Newton 150/750"));
+        assert_eq!(info.camera.as_deref(), Some("ZWO ASI462MC"));
+        assert_eq!(info.filter.as_deref(), Some("RGB"));
+    }
+
+    #[test]
+    fn unknown_values_are_left_out() {
+        let path = temp("empty.fits");
+        save_with(&path, &picture(1), &SaveOptions { float_tiff: false, metadata: Some(Metadata::default()) }).unwrap();
+        let header = String::from_utf8_lossy(&std::fs::read(&path).unwrap()[..2880]).into_owned();
+        let _ = std::fs::remove_file(&path);
+        assert!(header.contains("SWCREATE="));
+        for key in ["DATE-OBS", "OBJECT", "TELESCOP", "FOCALLEN", "SCALE", "OBSERVER", "TIMESYS"] {
+            assert!(!header.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn tiff_tags_hold_the_metadata() {
+        use tiff::tags::Tag;
+        for float_tiff in [false, true] {
+            let path = temp(&format!("tags-{float_tiff}.tif"));
+            save_with(&path, &picture(3), &SaveOptions { float_tiff, metadata: Some(metadata()) }).unwrap();
+            let mut decoder = tiff::decoder::Decoder::new(std::fs::File::open(&path).map(std::io::BufReader::new).unwrap()).unwrap();
+            let mut tag = |t| decoder.get_tag_ascii_string(t).unwrap();
+            assert_eq!(tag(Tag::DateTime), "2026:09:19 22:15:24");
+            assert_eq!(tag(Tag::Software), SOFTWARE);
+            assert_eq!(tag(Tag::ImageDescription), "Jupiter, 2026-09-19 22:15:24 UT, Newton 150/750 + ZWO ASI462MC, filter RGB");
+            assert_eq!(tag(Tag::Artist), "Niccolo");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn png_text_chunks_hold_the_metadata() {
+        let path = temp("tags.png");
+        save_with(&path, &picture(3), &SaveOptions { float_tiff: false, metadata: Some(metadata()) }).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // Il decodificatore controlla anche i CRC dei blocchi aggiunti.
+        assert!(load(&path).is_ok());
+        let _ = std::fs::remove_file(&path);
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(format!("tEXtSoftware\0{SOFTWARE}").as_bytes()));
+        assert!(has(b"tEXtAuthor\0Niccol\xf2"), "testo in Latin-1");
+        assert!(has(b"tEXtDescription\0Jupiter, 2026-09-19 22:15:24 UT"));
+        assert!(has(b"tEXtCreation Time\x002026-09-19T22:15:24"));
     }
 }
