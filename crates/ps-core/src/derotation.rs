@@ -1,6 +1,10 @@
 //! Derotazione di Giove e Saturno: più riprese della stessa sera, fatte a qualche minuto
 //! l'una dall'altra, portate allo stesso istante e sommate.
 //!
+//! Questo è il motore semplice, usato dall'animazione (due riprese vicine girate fino a un
+//! istante). La finestra Derotazione e Mono → RGB derotato usano [`auto`], che misura il lembo
+//! di ogni ripresa e separa la luce dal dettaglio.
+//!
 //! Ogni immagine mostra il pianeta ruotato di `360° · Δt / periodo` rispetto all'istante di
 //! riferimento. Per ogni pixel del risultato si trova il punto del globo che vi si vede
 //! (sferoide schiacciato, inclinato verso di noi di B), lo si sposta in longitudine di quanto

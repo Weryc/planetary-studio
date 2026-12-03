@@ -600,8 +600,8 @@ impl PlanetaryStudio {
         match choice {
             Choice::Mosaic => self.mosaic_editor.start(ctx, paths),
             Choice::Derotation => self.derotation_editor.start(ctx, paths, body.filter(|b| crate::derotation_ui::derotates(*b))),
-            Choice::MonoRgb => self.mono_rgb_editor.start(ctx, paths, false, body),
-            Choice::MonoRgbDerotated => self.mono_rgb_editor.start(ctx, paths, true, body),
+            Choice::MonoRgb => self.mono_rgb_editor.start(ctx, paths, body),
+            Choice::MonoRgbDerotated => self.derotation_editor.start_channels(ctx, paths, body.filter(|b| crate::derotation_ui::derotates(*b)), None),
             Choice::Animation => self.animation_editor.start(ctx, paths, body),
         }
     }
@@ -622,7 +622,11 @@ impl PlanetaryStudio {
             && !paths.is_empty()
         {
             let body = crate::derotation_ui::named_body(&paths).filter(|b| crate::derotation_ui::derotates(*b));
-            self.mono_rgb_editor.start(ctx, paths, derotated, body);
+            if derotated {
+                self.derotation_editor.start_channels(ctx, paths, body, None);
+            } else {
+                self.mono_rgb_editor.start(ctx, paths, body);
+            }
         }
     }
 
@@ -642,6 +646,9 @@ impl PlanetaryStudio {
             let start = Instant::now();
             let event = match job.run() {
                 Ok(out) => {
+                    for note in &out.notes {
+                        ps_core::log::info("derotazione", note);
+                    }
                     let label = if out.lrgb { "LRGB" } else { "RGB" };
                     let derotated = Derotated { frames: job.items.len(), moment: out.moment, mono: Some(label), rotated: job.derotate.is_some() };
                     let image = out.image;
@@ -3161,11 +3168,15 @@ impl eframe::App for PlanetaryStudio {
             self.pending_mosaic = None;
             self.create_mosaic(ctx, mosaic, images, false);
         }
-        if let Some(DerotationOutcome::Create(job)) = self.derotation_editor.show(ctx) {
-            self.create_derotation(ctx, *job);
+        match self.derotation_editor.show(ctx) {
+            Some(DerotationOutcome::Create(job)) => self.create_derotation(ctx, *job),
+            Some(DerotationOutcome::Channels(job)) => self.create_mono_rgb(ctx, *job),
+            None => {}
         }
-        if let Some(MonoRgbOutcome::Create(job)) = self.mono_rgb_editor.show(ctx) {
-            self.create_mono_rgb(ctx, *job);
+        match self.mono_rgb_editor.show(ctx) {
+            Some(MonoRgbOutcome::Create(job)) => self.create_mono_rgb(ctx, *job),
+            Some(MonoRgbOutcome::Derotate { paths, roles, body }) => self.derotation_editor.start_channels(ctx, paths, body, Some(roles)),
+            None => {}
         }
         self.animation_editor.show(ctx);
         if let Some(c) = self.choose_editor.show(ctx) {

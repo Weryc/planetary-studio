@@ -4,9 +4,11 @@
 //! Due modi:
 //! - **classico** ([`compose`]): i canali si allineano al canale di riferimento (L se c'è,
 //!   altrimenti G) con la correlazione di fase e si fondono;
-//! - **derotato** ([`compose_derotated`], Giove e Saturno): ogni canale è ripreso a un'ora
+//! - **derotato** ([`compose_derotated`], Giove, Saturno, Marte): ogni canale è ripreso a un'ora
 //!   diversa, e in pochi minuti il pianeta gira. Ogni canale viene portato allo stesso istante
-//!   (la media delle ore) con [`crate::derotation`], poi i canali si fondono.
+//!   (la media delle ore) sul globo del pianeta ([`crate::derotation::auto::derotate_channels`]):
+//!   lembo misurato per canale, luce del bordo tolta e rimessa sulla geometria comune, dettaglio
+//!   girato sul globo; poi i canali si fondono.
 //!
 //! LRGB: il colore viene da RGB e il dettaglio dal canale L. Ogni pixel RGB è scalato perché la
 //! sua luminanza diventi quella di L (la tinta resta, la luminosità segue L); in precedenza L è
@@ -18,7 +20,7 @@
 use crate::align::{measure_shift, shift};
 use crate::capture::Moment;
 use crate::capture::Body;
-use crate::derotation::{self, Frame, Globe, JupiterSystem, Params};
+use crate::derotation::{self, Globe, auto};
 use crate::image::{Image, bilinear_clamped};
 use crate::tr;
 use rayon::prelude::*;
@@ -90,7 +92,7 @@ pub enum Error {
     NotMono(String),
     /// Dimensioni diverse (e il ricampionamento non è stato chiesto).
     Size { name: String, got: (usize, usize), expected: (usize, usize), reference: String },
-    /// La versione derotata vale solo per Giove e Saturno.
+    /// La versione derotata vale solo per Giove, Saturno e Marte.
     BodyNotDerotatable(Option<Body>),
     /// Manca l'ora della ripresa.
     NoTime(String),
@@ -116,7 +118,7 @@ impl Error {
                 expected.1
             ),
             Error::BodyNotDerotatable(Some(b)) => tr!("La derotazione vale per Giove, Saturno e Marte, non per {}.", "Derotation applies to Jupiter, Saturn and Mars, not {}.", b.label()),
-            Error::BodyNotDerotatable(None) => crate::i18n::tl("La derotazione vale solo per Giove e Saturno: scegli il pianeta.").to_string(),
+            Error::BodyNotDerotatable(None) => crate::i18n::tl("La derotazione vale per Giove, Saturno e Marte: scegli il pianeta.").to_string(),
             Error::NoTime(name) => tr!("Manca l'ora della ripresa di {name}: la derotazione la richiede (dal nome del file o dal log; si può scrivere a mano).", "The capture time of {name} is missing: derotation needs it (from the file name or the log; it can be typed in)."),
             Error::NoDisk(name) => tr!("Il disco del pianeta non si trova in {name}.", "The planet's disk was not found in {name}."),
             Error::Empty => crate::i18n::tl("Nessuna immagine da unire").to_string(),
@@ -125,6 +127,7 @@ impl Error {
 }
 
 /// Il risultato.
+#[derive(Clone)]
 pub struct Output {
     pub image: Image,
     /// L'istante a cui sono portati i canali (solo per la versione derotata).
@@ -134,6 +137,11 @@ pub struct Output {
     pub lrgb: bool,
     /// Il verso di rotazione usato (solo per la versione derotata).
     pub mirrored: Option<bool>,
+    /// Cosa ha trovato la derotazione (verso, ore corrette…), nella lingua corrente.
+    pub notes: Vec<String>,
+    /// La soluzione della derotazione (globo e rotazione di ogni canale, nello stesso ordine degli
+    /// ingressi; i globi sono sulla dimensione del risultato), per mostrarla prima di creare.
+    pub solution: Option<auto::Solution>,
 }
 
 /// Come unire.
@@ -144,15 +152,15 @@ pub struct Options {
     pub resize: bool,
     /// Allinea i canali fra loro (modo classico).
     pub align: bool,
-    pub system: JupiterSystem,
-    /// Immagine specchiata (come in [`Params`]); `None` = si sceglie il verso che fa coincidere
-    /// meglio i dischi (un verso sbagliato sposta i dettagli due volte invece di fermarli).
+    /// Immagine specchiata (versione derotata); `None` = trovato dalle immagini: il dettaglio
+    /// dei canali coincide meglio nel verso giusto (un verso sbagliato sposta i dettagli due
+    /// volte invece di fermarli), altrimenti dalle lune.
     pub mirrored: Option<bool>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { resize: false, align: true, system: JupiterSystem::II, mirrored: None }
+        Options { resize: false, align: true, mirrored: None }
     }
 }
 
@@ -258,13 +266,13 @@ pub fn compose(inputs: &[Input], options: &Options) -> Result<Output, Error> {
     };
     let (r, g, b, l) = (aligned(Role::R).ok_or(Error::Empty)?, aligned(Role::G).ok_or(Error::Empty)?, aligned(Role::B).ok_or(Error::Empty)?, aligned(Role::L));
     let lrgb = l.is_some();
-    Ok(Output { image: merge(r, g, b, l, size, depth_of(inputs)), moment: None, span_minutes: 0.0, lrgb, mirrored: None })
+    Ok(Output { image: merge(r, g, b, l, size, depth_of(inputs)), moment: None, span_minutes: 0.0, lrgb, mirrored: None, notes: Vec::new(), solution: None })
 }
 
-/// I controlli della versione derotata: quelli di [`validate`], il pianeta (Giove o Saturno)
-/// e l'ora di ogni ripresa. Restituisce il pianeta e la dimensione del risultato.
+/// I controlli della versione derotata: quelli di [`validate`], il pianeta (Giove, Saturno o
+/// Marte) e l'ora di ogni ripresa. Restituisce il pianeta e la dimensione del risultato.
 pub fn check_derotated(inputs: &[Input], body: Option<Body>, options: &Options) -> Result<(Body, (usize, usize)), Error> {
-    let body = body.filter(|b| derotation::rotation_period(*b, options.system).is_some()).ok_or(Error::BodyNotDerotatable(body))?;
+    let body = body.filter(|b| derotation::rotation_period(*b, derotation::JupiterSystem::II).is_some()).ok_or(Error::BodyNotDerotatable(body))?;
     let size = validate(inputs, options.resize)?;
     if let Some(i) = inputs.iter().find(|i| !i.time.is_some_and(|t| t.valid())) {
         return Err(Error::NoTime(i.name.clone()));
@@ -272,124 +280,42 @@ pub fn check_derotated(inputs: &[Input], body: Option<Body>, options: &Options) 
     Ok((body, size))
 }
 
-/// Il modo derotato: ogni canale è portato all'istante medio delle riprese con la rotazione
-/// del pianeta, e poi i canali si fondono (senza altri allineamenti: i centri dei dischi e il
-/// loro affinamento li hanno già allineati). Solo Giove e Saturno, con l'ora di ogni ripresa.
+/// Il modo derotato: ogni canale è portato all'istante medio delle riprese sul globo del
+/// pianeta, sulla geometria del canale di riferimento (L, altrimenti G), e poi i canali si
+/// fondono. Il centro, il raggio e la rotazione di campo di ogni canale vengono dal suo lembo e
+/// dal confronto del dettaglio sul globo: non servono altri allineamenti.
 pub fn compose_derotated(inputs: &[Input], body: Option<Body>, options: &Options) -> Result<Output, Error> {
     let (body, size) = check_derotated(inputs, body, options)?;
-    let times: Vec<(&Input, Moment)> = inputs.iter().filter_map(|i| i.time.filter(Moment::valid).map(|t| (i, t))).collect();
-    let moment = derotation::mean_moment(&times.iter().map(|(_, t)| (*t, 1.0f32)).collect::<Vec<_>>()).ok_or(Error::Empty)?;
+    let times: Vec<Moment> = inputs.iter().filter_map(|i| i.time.filter(Moment::valid)).collect();
     let span_minutes = {
-        let (lo, hi) = times.iter().fold((f64::MAX, f64::MIN), |(lo, hi), (_, t)| (lo.min(t.julian()), hi.max(t.julian())));
+        let (lo, hi) = times.iter().fold((f64::MAX, f64::MIN), |(lo, hi), t| (lo.min(t.julian()), hi.max(t.julian())));
         (hi - lo) * 24.0 * 60.0
     };
-    // I canali alla stessa dimensione; il disco di ciascuno (dato o cercato).
     let images: Vec<Image> = inputs.iter().map(|i| Image::new(size.0, size.1, vec![sized(i.image, size)], i.image.source_bit_depth)).collect();
-    let mut globes = Vec::with_capacity(inputs.len());
-    for (input, image) in inputs.iter().zip(&images) {
-        let globe = match input.globe {
-            Some(g) => g,
-            None => {
-                let analysis = crate::analysis::analyze(image);
-                derotation::find_globe(image, &analysis).ok_or_else(|| Error::NoDisk(input.name.clone()))?
-            }
-        };
-        globes.push(globe);
-    }
-    // Raggio e orientamento comuni (la mediana), centri propri.
-    let median = |mut v: Vec<f32>| {
-        v.sort_by(f32::total_cmp);
-        v[v.len() / 2]
-    };
-    let radius = median(globes.iter().map(|g| g.radius).collect());
-    let angle = median(globes.iter().map(|g| g.angle).collect());
-    for g in &mut globes {
-        g.radius = radius;
-        g.angle = angle;
-    }
-    let reference_index = inputs.iter().position(|i| i.role == Role::L).or_else(|| inputs.iter().position(|i| i.role == Role::G)).expect("G present");
-    let base = Params::for_body(body, options.system, Some(&moment)).ok_or(Error::BodyNotDerotatable(Some(body)))?;
-    let reference = globes[reference_index];
-    let frames_for = || -> Vec<Frame> {
-        images
-            .iter()
-            .zip(&globes)
-            .zip(&times)
-            .map(|((image, &globe), (_, t))| Frame { image, globe, hours: derotation::hours_between(t, &moment), weight: 1.0, gain: [1.0; 3] })
-            .collect()
-    };
-    // The centres are refined so the derotated markings coincide; with the wrong turning
-    // direction that refinement absorbs the error as a shift of the discs, so the discs of the
-    // channels end up apart. The right direction is the one that leaves them together.
-    let attempt = |mirrored: bool| -> Result<(bool, Vec<Vec<f32>>, f32), Error> {
-        let params = Params { mirrored, ..base };
-        let mut frames = frames_for();
-        derotation::refine_centres(&mut frames, reference_index, &reference, &params, size);
-        let mut planes = Vec::with_capacity(frames.len());
-        for f in &frames {
-            let out = derotation::stack(std::slice::from_ref(f), &reference, &params, size, 1.0, None).ok_or(Error::Empty)?;
-            planes.push(out.channels()[0].clone());
-        }
-        let spread = disc_spread(&planes, size, &reference);
-        Ok((mirrored, planes, spread))
-    };
-    let (mirrored, mut planes) = match options.mirrored {
-        Some(m) => attempt(m).map(|(m, p, _)| (m, p))?,
-        None => {
-            let (a, b) = rayon::join(|| attempt(false), || attempt(true));
-            let (a, b) = (a?, b?);
-            let best = if b.2 < a.2 { b } else { a };
-            (best.0, best.1)
-        }
-    };
-    // After derotation the markings coincide; what is left is the centring of each disc and the
-    // atmosphere's colour dispersion (the red and blue discs sit a pixel or more apart in
-    // height). The measured residual brings every channel onto the reference.
-    if options.align {
-        let reference_plane = planes[reference_index].clone();
-        for (k, plane) in planes.iter_mut().enumerate() {
-            if k != reference_index {
-                let s = measure_shift(&reference_plane, plane, size.0, size.1);
-                *plane = shift(plane, size.0, size.1, s);
-            }
-        }
-    }
+    // A globe placed on an image of another size is scaled with it.
+    let globes: Vec<Option<Globe>> = inputs
+        .iter()
+        .map(|i| {
+            let (kx, ky) = (size.0 as f32 / i.image.width() as f32, size.1 as f32 / i.image.height() as f32);
+            i.globe.map(|g| Globe { cx: g.cx * kx, cy: g.cy * ky, radius: g.radius * 0.5 * (kx + ky), ..g })
+        })
+        .collect();
+    let captures: Vec<auto::Capture> = images.iter().zip(inputs).zip(&globes).map(|((image, input), globe)| auto::Capture { image, time: input.time, globe: *globe }).collect();
+    let reference = inputs.iter().position(|i| i.role == Role::L).or_else(|| inputs.iter().position(|i| i.role == Role::G)).expect("G present");
+    let mut settings = auto::Settings::new(body);
+    settings.mirrored = options.mirrored;
+    let channels = auto::derotate_channels(&captures, &settings, reference).map_err(|e| match e {
+        auto::Error::NoDisk(k) => Error::NoDisk(inputs[k].name.clone()),
+        auto::Error::Body(b) => Error::BodyNotDerotatable(Some(b)),
+        auto::Error::Empty => Error::Empty,
+    })?;
+    let moment = channels.solution.moment.or_else(|| derotation::mean_moment(&times.iter().map(|t| (*t, 1.0f32)).collect::<Vec<_>>()));
+    let mirrored = channels.solution.params.mirrored;
+    let notes = channels.solution.notes.clone();
+    let solution = Some(channels.solution);
+    let mut planes = channels.planes;
     let mut take = |role: Role| inputs.iter().position(|i| i.role == role).map(|k| std::mem::take(&mut planes[k]));
     let (r, g, b, l) = (take(Role::R).ok_or(Error::Empty)?, take(Role::G).ok_or(Error::Empty)?, take(Role::B).ok_or(Error::Empty)?, take(Role::L));
     let lrgb = l.is_some();
-    Ok(Output { image: merge(r, g, b, l, size, depth_of(inputs)), moment: Some(moment), span_minutes, lrgb, mirrored: Some(mirrored) })
-}
-
-/// How far apart the channels' discs are: the mean distance of each disc's centre (the centroid
-/// of what is brighter than half the peak, near the planet) from the mean of the centres, px.
-fn disc_spread(planes: &[Vec<f32>], size: (usize, usize), globe: &Globe) -> f32 {
-    let (w, h) = size;
-    let reach = 1.3 * globe.radius;
-    let centres: Vec<[f32; 2]> = planes
-        .iter()
-        .map(|p| {
-            let mut peak = 0.0f32;
-            for y in 0..h {
-                for x in 0..w {
-                    if (x as f32 - globe.cx).hypot(y as f32 - globe.cy) <= reach {
-                        peak = peak.max(p[y * w + x]);
-                    }
-                }
-            }
-            let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0.0f64);
-            for y in 0..h {
-                for x in 0..w {
-                    if p[y * w + x] > 0.5 * peak && (x as f32 - globe.cx).hypot(y as f32 - globe.cy) <= reach {
-                        sx += x as f64;
-                        sy += y as f64;
-                        n += 1.0;
-                    }
-                }
-            }
-            if n > 0.0 { [(sx / n) as f32, (sy / n) as f32] } else { [globe.cx, globe.cy] }
-        })
-        .collect();
-    let k = centres.len().max(1) as f32;
-    let mean = [centres.iter().map(|c| c[0]).sum::<f32>() / k, centres.iter().map(|c| c[1]).sum::<f32>() / k];
-    centres.iter().map(|c| (c[0] - mean[0]).hypot(c[1] - mean[1])).sum::<f32>() / k
+    Ok(Output { image: merge(r, g, b, l, size, depth_of(inputs)), moment, span_minutes, lrgb, mirrored: Some(mirrored), notes, solution })
 }

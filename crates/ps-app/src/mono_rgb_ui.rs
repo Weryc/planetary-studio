@@ -1,9 +1,13 @@
 //! The "Mono → RGB" window: monochrome captures taken through R, G and B filters (and
-//! optionally L) become one colour image, either lined up as they are (classic) or, for Jupiter
-//! and Saturn, each brought to the same instant by the planet's rotation (derotated). The
-//! checks live in `ps_core::monocolor`; here the files are listed, their channels and times
-//! assigned (from the file name or the log, else by hand), and the first problem is said in
-//! words, with the button disabled until there is none.
+//! optionally L) become one colour image, lined up as they are (classic). The checks live in
+//! `ps_core::monocolor`; here the files are listed, their channels assigned (from the file name
+//! or the log, else by hand), and the first problem is said in words, with the button disabled
+//! until there is none.
+//!
+//! The derotated version (Jupiter, Saturn, Mars: each channel brought to the same instant on the
+//! planet's globe) is the Derotation window in its channels mode, where the globe of each
+//! channel, the times and the result can be checked first: choosing it here hands the captures
+//! over. [`MonoJob`] is shared by both.
 
 use crate::instrument::CaptureState;
 use crate::theme::{self, TEXT, TEXT_WEAK};
@@ -12,7 +16,7 @@ use eframe::egui::{self, RichText, Vec2};
 use egui_material_icons::icons::*;
 use ps_core::Image;
 use ps_core::capture::{Body, Moment};
-use ps_core::derotation::JupiterSystem;
+use ps_core::derotation::Globe;
 use ps_core::i18n::tl;
 use ps_core::monocolor::{self, Input, Options, Output, Role};
 use ps_core::tr;
@@ -24,6 +28,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 pub enum MonoRgbOutcome {
     /// Build the colour image and open it.
     Create(Box<MonoJob>),
+    /// Continue in the Derotation window (channels mode) with these captures and channels.
+    Derotate { paths: Vec<PathBuf>, roles: Vec<Option<Role>>, body: Option<Body> },
 }
 
 /// One image of the job.
@@ -33,6 +39,14 @@ pub struct JobItem {
     pub image: Arc<Image>,
     pub role: Role,
     pub time: Option<Moment>,
+    /// The planet's globe placed by hand (derotated version), on this image's pixels.
+    pub globe: Option<Globe>,
+}
+
+impl JobItem {
+    pub fn input(&self) -> Input<'_> {
+        Input { name: self.name.clone(), image: &self.image, role: self.role, time: self.time, globe: self.globe }
+    }
 }
 
 /// Everything the merge needs, away from the window.
@@ -44,13 +58,18 @@ pub struct MonoJob {
     pub options: Options,
     /// The file the result is named after.
     pub path: PathBuf,
+    /// The result, when already made (for the preview of the derotated version).
+    pub done: Option<Arc<Output>>,
 }
 
 impl MonoJob {
     /// Merge, returning the colour image with the instant its channels refer to: the one they
     /// were brought to, else the mean of the times known.
     pub fn run(&self) -> Result<Output, monocolor::Error> {
-        let inputs: Vec<Input> = self.items.iter().map(|i| Input { name: i.name.clone(), image: &i.image, role: i.role, time: i.time, globe: None }).collect();
+        if let Some(done) = &self.done {
+            return Ok((**done).clone());
+        }
+        let inputs: Vec<Input> = self.items.iter().map(JobItem::input).collect();
         let mut out = match self.derotate {
             Some(body) => monocolor::compose_derotated(&inputs, Some(body), &self.options)?,
             None => monocolor::compose(&inputs, &self.options)?,
@@ -74,7 +93,6 @@ struct Row {
     role: Option<Role>,
     /// `AAAA-MM-DD HH:MM:SS`, or only the time when the date is the one of the other captures.
     time_text: String,
-    time_from: &'static str,
 }
 
 enum Msg {
@@ -84,13 +102,9 @@ enum Msg {
 
 pub struct MonoRgbEditor {
     pub open: bool,
-    derotated: bool,
     rows: Vec<Row>,
+    /// The planet, handed over with the captures when the derotated version is chosen.
     body: Option<Body>,
-    system: JupiterSystem,
-    mirrored: bool,
-    /// Pick the turning direction automatically.
-    auto_mirror: bool,
     align: bool,
     resize: bool,
     busy: Option<String>,
@@ -101,7 +115,7 @@ pub struct MonoRgbEditor {
 impl Default for MonoRgbEditor {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { open: false, derotated: false, rows: Vec::new(), body: None, system: JupiterSystem::II, mirrored: false, auto_mirror: true, align: true, resize: false, busy: None, tx, rx }
+        Self { open: false, rows: Vec::new(), body: None, align: true, resize: false, busy: None, tx, rx }
     }
 }
 
@@ -142,10 +156,9 @@ pub fn parse_time(text: &str, date: Option<(i32, u32, u32)>) -> Option<Moment> {
 }
 
 impl MonoRgbEditor {
-    /// The images of these captures; `derotated` starts the window in that mode, `body` is the
-    /// planet when the names say it.
-    pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, derotated: bool, body: Option<Body>) {
-        *self = Self { open: true, derotated, body: body.filter(|b| ps_core::derotation::rotation_period(*b, JupiterSystem::II).is_some()), ..Default::default() };
+    /// The images of these captures; `body` is the planet when the names say it.
+    pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, body: Option<Body>) {
+        *self = Self { open: true, body: body.filter(|b| crate::derotation_ui::derotates(*b)), ..Default::default() };
         self.busy = Some(tr!("Caricamento di {} immagini…", "Loading {} images…", paths.len()));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -165,7 +178,7 @@ impl MonoRgbEditor {
                     Err(e) => (None, Some(tr!("{name}: non si apre ({e})", "{name}: cannot be opened ({e})"))),
                 };
                 let time_text = capture.info.time.as_ref().map(format_time).unwrap_or_default();
-                rows.push(Row { path, name, image, error, role, time_text, time_from: capture.time_from });
+                rows.push(Row { path, name, image, error, role, time_text });
             }
             // The same channel named twice is not a guess to keep.
             for role in Role::ALL {
@@ -198,7 +211,7 @@ impl MonoRgbEditor {
     }
 
     fn options(&self) -> Options {
-        Options { resize: self.resize, align: self.align, system: self.system, mirrored: if self.auto_mirror { None } else { Some(self.mirrored) } }
+        Options { resize: self.resize, align: self.align, mirrored: None }
     }
 
     /// The job as set now, or the first thing that is wrong, in words.
@@ -222,13 +235,12 @@ impl MonoRgbEditor {
             } else {
                 Some(parse_time(&r.time_text, date).ok_or_else(|| tr!("L'ora di {} non è valida: scrivi AAAA-MM-DD HH:MM:SS (o solo HH:MM:SS se la data è quella delle altre).", "The time of {} is not valid: write YYYY-MM-DD HH:MM:SS (or just HH:MM:SS if the date is the others').", r.name))?)
             };
-            items.push(JobItem { name: r.name.clone(), image: Arc::clone(image), role, time });
+            items.push(JobItem { name: r.name.clone(), image: Arc::clone(image), role, time, globe: None });
         }
         let options = self.options();
-        let job = MonoJob { items, derotate: if self.derotated { self.body } else { None }, options, path: PathBuf::new() };
-        let inputs: Vec<Input> = job.items.iter().map(|i| Input { name: i.name.clone(), image: &i.image, role: i.role, time: i.time, globe: None }).collect();
-        let checked = if self.derotated { monocolor::check_derotated(&inputs, self.body, &options).map(|_| ()) } else { monocolor::validate(&inputs, options.resize).map(|_| ()) };
-        checked.map_err(|e| e.message())?;
+        let job = MonoJob { items, derotate: None, options, path: PathBuf::new(), done: None };
+        let inputs: Vec<Input> = job.items.iter().map(JobItem::input).collect();
+        monocolor::validate(&inputs, options.resize).map_err(|e| e.message())?;
         // The result is named after the green capture (or the luminance one).
         let named = job.items.iter().find(|i| i.role == Role::G).or(job.items.first()).map(|i| i.name.clone()).unwrap_or_default();
         let path = self.rows.iter().find(|r| r.name == named).map(|r| r.path.clone()).unwrap_or_default();
@@ -251,22 +263,26 @@ impl MonoRgbEditor {
 
     fn body_ui(&mut self, ui: &mut egui::Ui) -> Option<MonoRgbOutcome> {
         ui.label(caps(tl("MODO")));
-        let options = [(false, None, tl("Classico")), (true, None, tl("Derotato (Giove, Saturno)"))];
-        crate::widgets::segmented(ui, &mut self.derotated, &options);
-        crate::panels::hint(
-            ui,
-            if self.derotated {
-                tl("Ogni canale è portato allo stesso istante compensando la rotazione del pianeta: serve l'ora di ogni ripresa. Per Giove e Saturno, riprese a minuti di distanza.")
-            } else {
-                tl("I canali vengono allineati fra loro e fusi. Con un canale L si ottiene un LRGB: il colore viene da R, G e B, il dettaglio da L.")
-            },
-        );
+        let derotated_label = tr!("Derotato (Giove, Saturno, Marte)", "Derotated (Jupiter, Saturn, Mars)");
+        let options = [(false, None, tl("Classico")), (true, None, derotated_label.as_str())];
+        let mut derotated = false;
+        crate::widgets::segmented(ui, &mut derotated, &options);
+        if derotated && self.busy.is_none() {
+            // The derotated version is checked in the Derotation window: the captures go there.
+            self.open = false;
+            let paths = self.rows.iter().map(|r| r.path.clone()).collect();
+            let roles = self.rows.iter().map(|r| r.role).collect();
+            return Some(MonoRgbOutcome::Derotate { paths, roles, body: self.body });
+        }
+        crate::panels::hint(ui, tl("I canali vengono allineati fra loro e fusi. Con un canale L si ottiene un LRGB: il colore viene da R, G e B, il dettaglio da L."));
+        ui.label(RichText::new(tr!(
+            "Per Giove, Saturno e Marte ripresi a minuti di distanza, «Derotato» porta ogni canale allo stesso istante sul globo, con l'anteprima prima di creare.",
+            "For Jupiter, Saturn and Mars captured minutes apart, «Derotated» brings each channel to the same instant on the globe, with a preview before creating."
+        )).size(theme::size::SMALL).color(TEXT_WEAK));
 
         ui.add_space(theme::space::M);
         ui.label(caps(tl("IMMAGINI")));
-        let date = self.default_date();
-        let derotated = self.derotated;
-        egui::Grid::new("mono-rgb-rows").num_columns(if derotated { 4 } else { 3 }).spacing([10.0, 6.0]).show(ui, |ui| {
+        egui::Grid::new("mono-rgb-rows").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
             for r in &mut self.rows {
                 ui.add(egui::Label::new(RichText::new(&r.name).size(theme::size::SMALL).color(TEXT)).truncate()).on_hover_text(r.path.display().to_string());
                 let size = r.image.as_ref().map(|i| format!("{}×{}{}", i.width(), i.height(), if i.is_mono() { "" } else { " · colore" }));
@@ -285,17 +301,6 @@ impl MonoRgbEditor {
                             });
                         }
                     });
-                if derotated {
-                    let valid = r.time_text.trim().is_empty() || parse_time(&r.time_text, date).is_some();
-                    let mut edit = egui::TextEdit::singleline(&mut r.time_text).desired_width(150.0).hint_text(tl("AAAA-MM-DD HH:MM:SS"));
-                    if !valid {
-                        edit = edit.text_color(theme::DANGER);
-                    }
-                    let response = ui.add(edit);
-                    if !r.time_from.is_empty() && !r.time_text.is_empty() {
-                        response.on_hover_text(r.time_from);
-                    }
-                }
                 ui.end_row();
             }
         });
@@ -305,26 +310,7 @@ impl MonoRgbEditor {
 
         ui.add_space(theme::space::M);
         ui.label(caps(tl("OPZIONI")));
-        if self.derotated {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tl("Pianeta")).size(theme::size::SMALL));
-                for body in [Body::Jupiter, Body::Saturn] {
-                    if ui.selectable_label(self.body == Some(body), body.label()).clicked() {
-                        self.body = Some(body);
-                    }
-                }
-                if self.body == Some(Body::Jupiter) {
-                    let options = [(JupiterSystem::II, None, tl("Sistema II")), (JupiterSystem::I, None, tl("Sistema I"))];
-                    crate::widgets::segmented(ui, &mut self.system, &options);
-                }
-            });
-            toggle_row(ui, &mut self.auto_mirror, tl("Verso di rotazione automatico")).on_hover_text(tl("Prova i due versi e tiene quello che fa coincidere meglio i dischi dei canali"));
-            ui.add_enabled_ui(!self.auto_mirror, |ui| {
-                toggle_row(ui, &mut self.mirrored, tl("Immagine specchiata")).on_hover_text(tl("Con un diagonale o un riflettore l'immagine può essere specchiata: i dettagli sembrano girare da destra a sinistra"));
-            });
-        } else {
-            toggle_row(ui, &mut self.align, tl("Allinea i canali")).on_hover_text(tl("Corregge gli spostamenti fra le immagini con la correlazione di fase, usando L (o G) come riferimento"));
-        }
+        toggle_row(ui, &mut self.align, tl("Allinea i canali")).on_hover_text(tl("Corregge gli spostamenti fra le immagini con la correlazione di fase, usando L (o G) come riferimento"));
         let sizes: Vec<(usize, usize)> = self.rows.iter().filter_map(|r| r.image.as_ref().map(|i| (i.width(), i.height()))).collect();
         if sizes.windows(2).any(|w| w[0] != w[1]) {
             toggle_row(ui, &mut self.resize, tl("Ricampiona alla dimensione del riferimento")).on_hover_text(tl("Le immagini più piccole o più grandi vengono portate alla dimensione di L (o di G) con un'interpolazione bilineare"));
@@ -339,12 +325,7 @@ impl MonoRgbEditor {
         }
         let job = self.job();
         let lrgb = self.rows.iter().any(|r| r.role == Some(Role::L));
-        let label = match (lrgb, self.derotated) {
-            (true, true) => tl("Crea l'LRGB derotato"),
-            (true, false) => tl("Crea l'LRGB"),
-            (false, true) => tl("Crea l'RGB derotato"),
-            (false, false) => tl("Crea l'RGB"),
-        };
+        let label = if lrgb { tl("Crea l'LRGB") } else { tl("Crea l'RGB") };
         if let Err(why) = &job
             && self.busy.is_none()
         {

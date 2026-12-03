@@ -1028,7 +1028,7 @@ pub static EN: &[(&str, &str)] = &[
     ("Unisce immagini sovrapposte dello stesso soggetto (Luna, Sole…) in una sola", "Joins overlapping images of the same subject (Moon, Sun…) into one"),
     ("Unisce le immagini monocromatiche R, G, B (e L) in una a colori, allineandole", "Merges the monochrome R, G, B (and L) images into a colour one, aligning them"),
     ("mono", "mono"),
-    ("La derotazione vale solo per Giove e Saturno: scegli il pianeta.", "Derotation only applies to Jupiter and Saturn: choose the planet."),
+    ("La derotazione vale per Giove, Saturno e Marte: scegli il pianeta.", "Derotation applies to Jupiter, Saturn and Mars: choose the planet."),
     ("Nessuna immagine da unire", "No image to merge"),
     ("Le immagini sono specchiate: la superficie gira da destra a sinistra.", "The images are mirrored: the surface turns from right to left."),
     ("Normale", "Normal"),

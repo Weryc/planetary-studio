@@ -5,8 +5,16 @@
 //! globe found on each capture so it can be checked and corrected (drag to move, the handle on
 //! the equator to resize, the one over the pole to turn), the time of each capture (editable),
 //! the result and the planet's map; then the sum is opened as a normal image.
+//!
+//! The same window, in its *channels* mode, is "Mono → RGB derotato": monochrome captures
+//! through R, G, B (and L) are each brought to the same instant on the globe
+//! ([`ps_core::monocolor::compose_derotated`]) and merged into one colour image. Each capture
+//! gets a channel instead of an on/off switch; the preview is the colour result itself (computed
+//! off the UI thread, then shown reduced), the globe found on each channel can be corrected the
+//! same way, and "Create" opens that very result.
 
 use crate::instrument::CaptureState;
+use crate::mono_rgb_ui::{JobItem, MonoJob};
 use crate::theme::{self, ACCENT, TEXT, TEXT_WEAK};
 use crate::widgets::{ParamSlider, caps, primary_button, toggle};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
@@ -16,6 +24,7 @@ use ps_core::capture::{Body, Moment};
 use ps_core::derotation::Globe;
 use ps_core::derotation::auto::{self, Capture, Prepared, Reference, Settings, Solution, TurnSource};
 use ps_core::globe::{Projection, point};
+use ps_core::monocolor::{self, Input, Options, Role};
 use ps_core::tr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +34,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 pub enum DerotationOutcome {
     /// Sum at full size and open the result.
     Create(Box<StackJob>),
+    /// Open the colour image made from the channels (already computed for the preview).
+    Channels(Box<MonoJob>),
 }
 
 /// What the opened sum came from (for its title, its name and its capture time).
@@ -78,9 +89,11 @@ struct Item {
     /// The time being typed.
     time_text: String,
     time_bad: bool,
-    /// The globe placed by hand (else measured).
+    /// The globe placed by hand (else measured), on this capture's own pixels.
     globe: Option<Globe>,
     enabled: bool,
+    /// The channel (channels mode; `None` = left out).
+    role: Option<Role>,
     error: Option<String>,
 }
 
@@ -102,7 +115,7 @@ enum Grip {
 enum Job {
     Progress(String),
     Loaded { items: Vec<LoadedItem>, body: Option<Body> },
-    Solved { generation: u64, key: String, prepared: Arc<Vec<Prepared>>, result: Result<(Solution, Image, Option<Image>), String> },
+    Solved { generation: u64, key: String, prepared: Arc<Vec<Prepared>>, result: Result<(Solution, Image, Option<Image>), String>, channels: Option<Box<MonoJob>> },
 }
 
 struct LoadedItem {
@@ -111,11 +124,18 @@ struct LoadedItem {
     thumb: Option<ColorImage>,
     time: Option<Moment>,
     time_from: &'static str,
+    role: Option<Role>,
     error: Option<String>,
 }
 
 pub struct DerotationEditor {
     pub open: bool,
+    /// Channels mode: monochrome R, G, B (L) captures become one colour image.
+    channels: bool,
+    /// Channels mode: resample to the reference channel's size the captures of another size.
+    resize: bool,
+    /// Channels mode: the job of the result shown, with that result in it.
+    channel_job: Option<Box<MonoJob>>,
     body: Body,
     items: Vec<Item>,
     reference: Option<usize>,
@@ -148,6 +168,9 @@ impl Default for DerotationEditor {
         let (tx, rx) = channel();
         Self {
             open: false,
+            channels: false,
+            resize: false,
+            channel_job: None,
             body: Body::Jupiter,
             items: Vec::new(),
             reference: None,
@@ -258,7 +281,21 @@ impl DerotationEditor {
 
     /// The images of these captures, of `body` when known (else as the first one looks).
     pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, body: Option<Body>) {
-        *self = Self { open: true, body: body.unwrap_or(Body::Jupiter), ..Default::default() };
+        self.load(ctx, paths, body, false, None);
+    }
+
+    /// Channels mode ("Mono → RGB derotato"): monochrome captures through R, G, B (and L).
+    /// `roles` are the channels already chosen, in the order of `paths` (else from the filter
+    /// in the log or the name).
+    pub fn start_channels(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, body: Option<Body>, roles: Option<Vec<Option<Role>>>) {
+        self.load(ctx, paths, body, true, roles);
+    }
+
+    fn load(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, body: Option<Body>, channels: bool, roles: Option<Vec<Option<Role>>>) {
+        *self = Self { open: true, channels, body: body.unwrap_or(Body::Jupiter), ..Default::default() };
+        if channels {
+            self.view = View::Result;
+        }
         self.busy = Some(tr!("Caricamento di {} immagini…", "Loading {} images…", paths.len()));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -269,7 +306,12 @@ impl DerotationEditor {
                 tx.send(Job::Progress(tr!("Lettura dell'immagine {} di {total}…", "Reading image {} of {total}…", k + 1))).ok();
                 ctx.request_repaint();
                 let capture = CaptureState::read(&path);
-                let mut item = LoadedItem { path, image: None, thumb: None, time: capture.info.time, time_from: capture.time_from, error: None };
+                let role = match &roles {
+                    Some(r) => r.get(k).copied().flatten(),
+                    None if channels => monocolor::guess_role(capture.info.filter.as_deref(), path.file_stem().and_then(|s| s.to_str()).unwrap_or("")),
+                    None => None,
+                };
+                let mut item = LoadedItem { path, image: None, thumb: None, time: capture.info.time, time_from: capture.time_from, role, error: None };
                 match ps_io::load(&item.path) {
                     Ok(image) => {
                         if detected.is_none() {
@@ -281,6 +323,14 @@ impl DerotationEditor {
                     Err(e) => item.error = Some(format!("{}: {e}", item.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"))),
                 }
                 items.push(item);
+            }
+            // The same channel guessed twice is not a guess to keep.
+            if roles.is_none() {
+                for role in Role::ALL {
+                    if items.iter().filter(|i| i.role == Some(role)).count() > 1 {
+                        items.iter_mut().filter(|i| i.role == Some(role)).for_each(|i| i.role = None);
+                    }
+                }
             }
             // In the order they were taken (those without a time last).
             items.sort_by(|a, b| match (a.time, b.time) {
@@ -299,6 +349,7 @@ impl DerotationEditor {
             match job {
                 Job::Progress(text) => self.busy = Some(text),
                 Job::Loaded { items, body } => {
+                    let channels = self.channels;
                     self.items = items
                         .into_iter()
                         .enumerate()
@@ -306,7 +357,8 @@ impl DerotationEditor {
                             thumb: it.thumb.map(|t| ctx.load_texture(format!("derotation-capture-{k}"), t, egui::TextureOptions::LINEAR)),
                             time_text: it.time.as_ref().map(format_time).unwrap_or_default(),
                             time_bad: false,
-                            enabled: it.image.is_some(),
+                            enabled: it.image.is_some() && (!channels || it.role.is_some()),
+                            role: it.role,
                             globe: None,
                             path: it.path,
                             image: it.image,
@@ -321,12 +373,13 @@ impl DerotationEditor {
                     self.busy = None;
                     self.dirty = true;
                 }
-                Job::Solved { generation, key, prepared, result } => {
+                Job::Solved { generation, key, prepared, result, channels } => {
                     self.running = false;
                     self.prepared = Some((key, prepared));
                     if generation != self.generation {
                         continue;
                     }
+                    self.channel_job = channels;
                     match result {
                         Ok((solution, preview, map)) => {
                             let used = self.usable();
@@ -405,9 +458,81 @@ impl DerotationEditor {
         })
     }
 
+    /// The colour image as set now, once computed (channels mode): "Create" opens its result.
+    pub(crate) fn channel_job(&self) -> Option<MonoJob> {
+        let job = self.channel_job.as_deref()?;
+        let (used, _) = self.solution.as_ref()?;
+        (*used == self.usable()).then(|| job.clone())
+    }
+
+    fn channel_options(&self) -> Options {
+        Options { resize: self.resize, align: false, mirrored: self.mirrored }
+    }
+
+    /// The channels as set now, or what is wrong with them, in words.
+    fn channel_inputs(&self) -> Result<MonoJob, String> {
+        let used = self.usable();
+        let items: Vec<JobItem> = used
+            .iter()
+            .map(|&i| {
+                let it = &self.items[i];
+                let name = it.path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+                JobItem { name, image: Arc::clone(it.image.as_ref().expect("usable")), role: it.role.expect("usable"), time: it.time, globe: it.globe }
+            })
+            .collect();
+        let options = self.channel_options();
+        let inputs: Vec<Input> = items.iter().map(JobItem::input).collect();
+        monocolor::check_derotated(&inputs, Some(self.body), &options).map_err(|e| e.message())?;
+        // The result is named after the reference channel (L, else G).
+        let named = items.iter().position(|i| i.role == Role::L).or_else(|| items.iter().position(|i| i.role == Role::G)).unwrap_or(0);
+        let path = self.items[used[named]].path.clone();
+        Ok(MonoJob { items, derotate: Some(self.body), options, path, done: None })
+    }
+
+    /// Channels mode: the colour image itself, off the UI thread; the preview is a reduced copy
+    /// and "Create" opens the very result.
+    fn refresh_channels(&mut self, ctx: &egui::Context) {
+        self.channel_job = None;
+        let job = match self.channel_inputs() {
+            Ok(job) => job,
+            Err(e) => {
+                self.error = Some(e);
+                self.solution = None;
+                self.preview = None;
+                return;
+            }
+        };
+        self.generation += 1;
+        self.running = true;
+        let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
+        let total = job.items.len();
+        std::thread::spawn(move || {
+            tx.send(Job::Progress(tr!("Derotazione di {total} canali…", "Derotating {total} channels…"))).ok();
+            ctx.request_repaint();
+            let (result, channels) = match job.run() {
+                Ok(out) => match out.solution.clone() {
+                    Some(solution) => {
+                        let f = out.image.width().max(out.image.height()).div_ceil(720).max(1);
+                        let preview = if f > 1 { out.image.downscaled(f) } else { out.image.clone() };
+                        let done = MonoJob { done: Some(Arc::new(out)), ..job };
+                        (Ok((solution, preview, None)), Some(Box::new(done)))
+                    }
+                    None => (Err(monocolor::Error::Empty.message()), None),
+                },
+                Err(e) => (Err(e.message()), None),
+            };
+            tx.send(Job::Solved { generation, key: String::new(), prepared: Arc::new(Vec::new()), result, channels }).ok();
+            ctx.request_repaint();
+        });
+    }
+
     /// Prepare (when the captures changed), solve and draw a preview, off the UI thread.
     fn refresh(&mut self, ctx: &egui::Context) {
         self.dirty = false;
+        if self.channels {
+            self.refresh_channels(ctx);
+            return;
+        }
         let (used, images, times, globes) = self.snapshot();
         if used.is_empty() {
             self.solution = None;
@@ -449,7 +574,7 @@ impl DerotationEditor {
             if debug {
                 eprintln!("derotation refresh {generation}: {:.1} s", t0.elapsed().as_secs_f32());
             }
-            tx.send(Job::Solved { generation, key, prepared, result }).ok();
+            tx.send(Job::Solved { generation, key, prepared, result, channels: None }).ok();
             ctx.request_repaint();
         });
     }
@@ -469,7 +594,8 @@ impl DerotationEditor {
         }
         let mut outcome = None;
         let mut open = self.open;
-        crate::widgets::window(ctx, &tr!("Derotazione", "Derotation"))
+        let title = if self.channels { tr!("Mono → RGB derotato", "Derotated Mono → RGB") } else { tr!("Derotazione", "Derotation") };
+        crate::widgets::window(ctx, &title)
             .open(&mut open)
             .default_size([1080.0, 700.0])
             .min_size([760.0, 460.0])
@@ -491,18 +617,32 @@ impl DerotationEditor {
 
     fn side(&mut self, ui: &mut egui::Ui) -> Option<DerotationOutcome> {
         let mut changed = false;
-        ui.label(caps(&tr!("RIPRESE", "CAPTURES")));
-        crate::panels::hint(ui, &tr!(
-            "Immagini dello stesso pianeta e dello stesso filtro (o tutte a colori), riprese a pochi minuti l'una dall'altra. Il globo e la rotazione di ognuna si trovano da soli; l'ora (dal nome, dal log o dall'intestazione) serve a verificarli e si può correggere.",
-            "Images of the same planet with the same filter (or all in colour), taken a few minutes apart. The globe and turn of each are found automatically; the time (from the name, the log or the header) checks them and can be corrected."
-        ));
+        let channels = self.channels;
+        if channels {
+            ui.label(caps(&tr!("CANALI", "CHANNELS")));
+            crate::panels::hint(ui, &tr!(
+                "Riprese monocromatiche con i filtri R, G, B (e L), a pochi minuti l'una dall'altra. Ogni canale è portato sul globo all'istante medio delle riprese e riportato sull'immagine del canale di riferimento (L o G); il globo di ognuno si trova da solo e si può correggere. Serve l'ora di ogni ripresa.",
+                "Monochrome captures through the R, G, B (and L) filters, a few minutes apart. Each channel is brought on the globe to the captures' mean instant and back onto the image of the reference channel (L or G); each one's globe is found automatically and can be corrected. The time of each capture is needed."
+            ));
+        } else {
+            ui.label(caps(&tr!("RIPRESE", "CAPTURES")));
+            crate::panels::hint(ui, &tr!(
+                "Immagini dello stesso pianeta e dello stesso filtro (o tutte a colori), riprese a pochi minuti l'una dall'altra. Il globo e la rotazione di ognuna si trovano da soli; l'ora (dal nome, dal log o dall'intestazione) serve a verificarli e si può correggere.",
+                "Images of the same planet with the same filter (or all in colour), taken a few minutes apart. The globe and turn of each are found automatically; the time (from the name, the log or the header) checks them and can be corrected."
+            ));
+        }
         let moment = self.solution.as_ref().and_then(|(_, s)| s.moment);
         egui::ScrollArea::vertical().id_salt("derotation-frames").max_height(300.0).show(ui, |ui| {
             for i in 0..self.items.len() {
                 let fit = self.fit_of(i).copied();
                 let item = &mut self.items[i];
                 ui.horizontal(|ui| {
-                    if ui.add_enabled_ui(item.image.is_some(), |ui| toggle(ui, &mut item.enabled)).inner.changed() {
+                    if channels {
+                        if ui.add_enabled_ui(item.image.is_some(), |ui| role_picker(ui, i, &mut item.role)).inner {
+                            item.enabled = item.role.is_some();
+                            changed = true;
+                        }
+                    } else if ui.add_enabled_ui(item.image.is_some(), |ui| toggle(ui, &mut item.enabled)).inner.changed() {
                         changed = true;
                     }
                     let name = item.path.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
@@ -568,7 +708,7 @@ impl DerotationEditor {
                         TurnSource::Images => tr!("dalle immagini", "from the images"),
                         TurnSource::None => tr!("solo allineata", "only aligned"),
                     };
-                    let weight = if self.weigh_sharpness { tr!(" · peso {:.0} %", " · weight {:.0} %", f.weight * 100.0) } else { String::new() };
+                    let weight = if self.weigh_sharpness && !channels { tr!(" · peso {:.0} %", " · weight {:.0} %", f.weight * 100.0) } else { String::new() };
                     let colour = match f.source {
                         TurnSource::None => theme::WARNING,
                         _ if f.time_shift_min.is_some() => theme::WARNING,
@@ -635,6 +775,100 @@ impl DerotationEditor {
 
         ui.add_space(theme::space::M);
         ui.label(caps(&tr!("ISTANTE DI RIFERIMENTO", "REFERENCE INSTANT")));
+        if !channels {
+            self.reference_picker(ui, &mut changed);
+        }
+        match moment {
+            Some(m) => ui.label(RichText::new(tr!("Il pianeta è mostrato com'era alle {:02}:{:02}:{:02} UT del {}/{}/{}", "The planet is shown as it was at {:02}:{:02}:{:02} UT on {}/{}/{}", m.hour, m.minute, m.second.floor() as u32, m.day, m.month, m.year)).size(theme::size::SMALL).color(TEXT_WEAK)),
+            None if channels => ui.label(RichText::new(tr!("L'istante medio delle riprese.", "The captures' mean instant.")).size(theme::size::SMALL).color(TEXT_WEAK)),
+            None => ui.label(RichText::new(tr!("Senza ore: il riferimento è la rotazione media delle riprese.", "Without times: the reference is the captures' mean turn.")).size(theme::size::SMALL).color(TEXT_WEAK)),
+        };
+
+        ui.add_space(theme::space::M);
+        ui.label(caps(&tr!("OPZIONI", "OPTIONS")));
+        let mut row = |ui: &mut egui::Ui, on: &mut bool, label: String, help: String| {
+            ui.horizontal(|ui| {
+                if toggle(ui, on).changed() {
+                    changed = true;
+                }
+                ui.label(label).on_hover_text(help);
+            });
+        };
+        if channels {
+            let sizes: Vec<(usize, usize)> = self.items.iter().filter(|it| it.enabled).filter_map(|it| it.image.as_ref().map(|i| (i.width(), i.height()))).collect();
+            if sizes.windows(2).any(|w| w[0] != w[1]) {
+                row(ui, &mut self.resize, tr!("Ricampiona alla dimensione del riferimento", "Resample to the reference size"), tr!("Le immagini più piccole o più grandi vengono portate alla dimensione di L (o di G) con un'interpolazione bilineare", "Smaller or larger images are brought to the size of L (or G) with bilinear interpolation"));
+            }
+        } else {
+            row(ui, &mut self.use_times, tr!("Usa le ore delle riprese", "Use the capture times"), tr!("Le ore confermate dalle immagini danno la rotazione; quelle in disaccordo vengono corrette. Spento: la rotazione si misura solo sulle immagini.", "Times confirmed by the images give the turn; those that disagree are corrected. Off: the turn is measured on the images only."));
+            row(ui, &mut self.weigh_sharpness, tr!("Pesa per nitidezza", "Weigh by sharpness"), tr!("Le riprese con più dettaglio contano di più nella media", "Captures with more detail count more in the mean"));
+            row(ui, &mut self.clip, tr!("Scarta i valori anomali", "Reject outliers"), tr!("Sigma-clipping sul globo: in ogni pixel ignora i valori troppo lontani dagli altri (un difetto in una sola ripresa). Serve almeno tre riprese.", "Sigma clipping on the globe: in each pixel ignore values too far from the others (a defect in one capture). Needs at least three captures."));
+            if self.clip {
+                let label = tr!("Soglia", "Threshold");
+                let help = tr!("Quante deviazioni standard dal valore centrale prima di scartare: più bassa scarta di più", "How many standard deviations from the central value before rejecting: lower rejects more");
+                if ParamSlider::new(&label, &mut self.kappa, 1.0..=4.0, 2.5).decimals(1).suffix(" σ").help(&help).show(ui) {
+                    changed = true;
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr!("Verso di rotazione", "Turning direction")).size(theme::size::SMALL));
+            let (auto_label, normal, mirrored) = (tr!("Automatico", "Automatic"), tr!("Normale", "Normal"), tr!("Specchiato", "Mirrored"));
+            let options = [(None, None, auto_label.as_str()), (Some(false), None, normal.as_str()), (Some(true), None, mirrored.as_str())];
+            if crate::widgets::segmented(ui, &mut self.mirrored, &options) {
+                changed = true;
+            }
+        })
+        .response
+        .on_hover_text(if channels {
+            tr!("Con un diagonale o un riflettore l'immagine può essere specchiata: i dettagli girano da destra a sinistra. Automatico: prova i due versi e tiene quello in cui il dettaglio dei canali coincide meglio sul globo (se non si decide, dalle lune).", "With a diagonal or a reflector the image may be mirrored: the details turn right to left. Automatic: tries both directions and keeps the one where the channels' detail coincides best on the globe (when undecided, from the moons).")
+        } else {
+            tr!("Con un diagonale o un riflettore l'immagine può essere specchiata: i dettagli girano da destra a sinistra. Automatico: dal confronto fra ore e immagini, o dalle lune.", "With a diagonal or a reflector the image may be mirrored: the details turn right to left. Automatic: from comparing times and images, or from the moons.")
+        });
+        if changed {
+            self.dirty = true;
+        }
+
+        ui.add_space(theme::space::L);
+        if let Some(text) = &self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
+            });
+        } else if self.running || self.dirty {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(tr!("Calcolo…", "Computing…")).size(theme::size::SMALL).color(TEXT_WEAK));
+            });
+        }
+        let idle = self.busy.is_none() && !self.running && !self.dirty;
+        let mut outcome = None;
+        if channels {
+            let job = if idle { self.channel_job() } else { None };
+            let lrgb = self.items.iter().any(|it| it.enabled && it.role == Some(Role::L));
+            let label = if lrgb { tr!("Crea l'LRGB derotato", "Create the derotated LRGB") } else { tr!("Crea l'RGB derotato", "Create the derotated RGB") };
+            let create = primary_button(Some(ICON_CHECK), &label).min_size(Vec2::new(ui.available_width(), 32.0));
+            if ui.add_enabled(job.is_some(), create).on_hover_text(tr!("Apre per l'elaborazione l'immagine a colori dell'anteprima, a piena risoluzione", "Opens the preview's colour image, at full resolution, for processing")).clicked()
+                && let Some(job) = job
+            {
+                outcome = Some(DerotationOutcome::Channels(Box::new(job)));
+                self.open = false;
+            }
+            return outcome;
+        }
+        let job = if idle { self.job() } else { None };
+        let create = primary_button(Some(ICON_CHECK), &tr!("Crea l'immagine sommata", "Create the summed image")).min_size(Vec2::new(ui.available_width(), 32.0));
+        if ui.add_enabled(job.is_some(), create).on_hover_text(tr!("Deruota e somma le riprese a piena risoluzione e apre il risultato per l'elaborazione", "Derotates and sums the captures at full resolution and opens the result for processing")).clicked()
+            && let Some(job) = job
+        {
+            outcome = Some(DerotationOutcome::Create(Box::new(job)));
+            self.open = false;
+        }
+        outcome
+    }
+
+    /// Which instant the captures are brought to (summing mode).
+    fn reference_picker(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
         let label = |r: Option<usize>, items: &[Item]| match r {
             None => tr!("Media delle riprese", "Mean of the captures"),
             Some(i) => {
@@ -655,69 +889,8 @@ impl DerotationEditor {
             if let Some(i) = self.reference {
                 self.items[i].enabled = true;
             }
-            changed = true;
+            *changed = true;
         }
-        match moment {
-            Some(m) => ui.label(RichText::new(tr!("Il pianeta è mostrato com'era alle {:02}:{:02}:{:02} UT del {}/{}/{}", "The planet is shown as it was at {:02}:{:02}:{:02} UT on {}/{}/{}", m.hour, m.minute, m.second.floor() as u32, m.day, m.month, m.year)).size(theme::size::SMALL).color(TEXT_WEAK)),
-            None => ui.label(RichText::new(tr!("Senza ore: il riferimento è la rotazione media delle riprese.", "Without times: the reference is the captures' mean turn.")).size(theme::size::SMALL).color(TEXT_WEAK)),
-        };
-
-        ui.add_space(theme::space::M);
-        ui.label(caps(&tr!("OPZIONI", "OPTIONS")));
-        let mut row = |ui: &mut egui::Ui, on: &mut bool, label: String, help: String| {
-            ui.horizontal(|ui| {
-                if toggle(ui, on).changed() {
-                    changed = true;
-                }
-                ui.label(label).on_hover_text(help);
-            });
-        };
-        row(ui, &mut self.use_times, tr!("Usa le ore delle riprese", "Use the capture times"), tr!("Le ore confermate dalle immagini danno la rotazione; quelle in disaccordo vengono corrette. Spento: la rotazione si misura solo sulle immagini.", "Times confirmed by the images give the turn; those that disagree are corrected. Off: the turn is measured on the images only."));
-        row(ui, &mut self.weigh_sharpness, tr!("Pesa per nitidezza", "Weigh by sharpness"), tr!("Le riprese con più dettaglio contano di più nella media", "Captures with more detail count more in the mean"));
-        row(ui, &mut self.clip, tr!("Scarta i valori anomali", "Reject outliers"), tr!("Sigma-clipping sul globo: in ogni pixel ignora i valori troppo lontani dagli altri (un difetto in una sola ripresa). Serve almeno tre riprese.", "Sigma clipping on the globe: in each pixel ignore values too far from the others (a defect in one capture). Needs at least three captures."));
-        if self.clip {
-            let label = tr!("Soglia", "Threshold");
-            let help = tr!("Quante deviazioni standard dal valore centrale prima di scartare: più bassa scarta di più", "How many standard deviations from the central value before rejecting: lower rejects more");
-            if ParamSlider::new(&label, &mut self.kappa, 1.0..=4.0, 2.5).decimals(1).suffix(" σ").help(&help).show(ui) {
-                changed = true;
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr!("Verso di rotazione", "Turning direction")).size(theme::size::SMALL));
-            let (auto_label, normal, mirrored) = (tr!("Automatico", "Automatic"), tr!("Normale", "Normal"), tr!("Specchiato", "Mirrored"));
-            let options = [(None, None, auto_label.as_str()), (Some(false), None, normal.as_str()), (Some(true), None, mirrored.as_str())];
-            if crate::widgets::segmented(ui, &mut self.mirrored, &options) {
-                changed = true;
-            }
-        })
-        .response
-        .on_hover_text(tr!("Con un diagonale o un riflettore l'immagine può essere specchiata: i dettagli girano da destra a sinistra. Automatico: dal confronto fra ore e immagini, o dalle lune.", "With a diagonal or a reflector the image may be mirrored: the details turn right to left. Automatic: from comparing times and images, or from the moons."));
-        if changed {
-            self.dirty = true;
-        }
-
-        ui.add_space(theme::space::L);
-        if let Some(text) = &self.busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
-            });
-        } else if self.running || self.dirty {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new(tr!("Calcolo…", "Computing…")).size(theme::size::SMALL).color(TEXT_WEAK));
-            });
-        }
-        let job = if self.busy.is_none() && !self.running && !self.dirty { self.job() } else { None };
-        let create = primary_button(Some(ICON_CHECK), &tr!("Crea l'immagine sommata", "Create the summed image")).min_size(Vec2::new(ui.available_width(), 32.0));
-        let mut outcome = None;
-        if ui.add_enabled(job.is_some(), create).on_hover_text(tr!("Deruota e somma le riprese a piena risoluzione e apre il risultato per l'elaborazione", "Derotates and sums the captures at full resolution and opens the result for processing")).clicked()
-            && let Some(job) = job
-        {
-            outcome = Some(DerotationOutcome::Create(Box::new(job)));
-            self.open = false;
-        }
-        outcome
     }
 
     /// Minutes between the first and the last capture summed (with the times found).
@@ -733,14 +906,33 @@ impl DerotationEditor {
         if let Some((_, g)) = self.drag.filter(|_| self.selected == i) {
             return Some(g);
         }
-        self.items[i].globe.or_else(|| self.fit_of(i).map(|f| f.globe))
+        self.items[i].globe.or_else(|| {
+            let f = self.fit_of(i)?;
+            // Channels of another size were resampled to the reference's: back to their own pixels.
+            let (rw, rh) = self.result_size(i);
+            let img = self.items[i].image.as_ref()?;
+            let (kx, ky) = (img.width() as f32 / rw as f32, img.height() as f32 / rh as f32);
+            Some(Globe { cx: f.globe.cx * kx, cy: f.globe.cy * ky, radius: f.globe.radius * 0.5 * (kx + ky), ..f.globe })
+        })
+    }
+
+    /// The size of the pixels the solution's globes are on: the result's in channels mode (all
+    /// channels brought to the reference size), else capture `i`'s own.
+    fn result_size(&self, i: usize) -> (usize, usize) {
+        let own = self.items.get(i).and_then(|it| it.image.as_ref()).map_or((1, 1), |img| (img.width(), img.height()));
+        match self.channel_job.as_deref().and_then(|j| j.done.as_deref()) {
+            Some(out) if self.channels => (out.image.width(), out.image.height()),
+            _ => own,
+        }
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let (a, b, c) = (tr!("Ripresa", "Capture"), tr!("Risultato", "Result"), tr!("Mappa", "Map"));
             let options = [(View::Capture, Some(ICON_IMAGE), a.as_str()), (View::Result, Some(ICON_AUTORENEW), b.as_str()), (View::Map, Some(ICON_PUBLIC), c.as_str())];
-            crate::widgets::segmented(ui, &mut self.view, &options);
+            // A colour image from channels has no map of its own.
+            let shown = if self.channels { &options[..2] } else { &options[..] };
+            crate::widgets::segmented(ui, &mut self.view, shown);
             if self.view == View::Capture && !self.items.is_empty() {
                 if ui.small_button(ICON_CHEVRON_LEFT.codepoint).clicked() {
                     self.selected = (self.selected + self.items.len() - 1) % self.items.len();
@@ -762,13 +954,18 @@ impl DerotationEditor {
                     let fit = ((rect.width() - 24.0) / size.x).min((rect.height() - 24.0) / size.y);
                     let shown = Rect::from_center_size(rect.center(), size * fit);
                     painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    if let Some(img) = self.items.get(used[s.grid]).and_then(|it| it.image.as_ref()) {
-                        let k = shown.width() / img.width() as f32;
-                        self.overlay(&painter, shown.min, k, s.frames[s.grid].globe, false);
-                    }
+                    // The result is on the grid of the reference capture (resampled to its size, if any).
+                    let k = shown.width() / self.result_size(used[s.grid]).0 as f32;
+                    self.overlay(&painter, shown.min, k, s.frames[s.grid].globe, false);
                 }
                 _ => {
-                    placeholder(if self.busy.is_some() || self.running || self.dirty { tr!("Preparazione dell'anteprima…", "Preparing the preview…") } else { tr!("Nessuna ripresa da sommare", "No captures to sum") });
+                    placeholder(if self.busy.is_some() || self.running || self.dirty {
+                        tr!("Preparazione dell'anteprima…", "Preparing the preview…")
+                    } else if self.channels {
+                        tr!("Nessuna anteprima: vedi il messaggio a destra", "No preview: see the message on the right")
+                    } else {
+                        tr!("Nessuna ripresa da sommare", "No captures to sum")
+                    });
                 }
             },
             View::Map => match &self.map {
@@ -898,4 +1095,22 @@ impl DerotationEditor {
             response.ctx.set_cursor_icon(cursor);
         }
     }
+}
+
+/// The channel of capture `i` (channels mode); whether it changed.
+fn role_picker(ui: &mut egui::Ui, i: usize, role: &mut Option<Role>) -> bool {
+    let before = *role;
+    let long = |r: Option<Role>| match r {
+        None => tr!("— esclusa", "— excluded"),
+        Some(Role::R) => tr!("R · rosso", "R · red"),
+        Some(Role::G) => tr!("G · verde", "G · green"),
+        Some(Role::B) => tr!("B · blu", "B · blue"),
+        Some(Role::L) => tr!("L · luminanza", "L · luminance"),
+    };
+    egui::ComboBox::from_id_salt(("derotation-role", i)).width(44.0).selected_text(role.map_or("—", |r| r.label())).show_ui(ui, |ui| {
+        for r in [None, Some(Role::R), Some(Role::G), Some(Role::B), Some(Role::L)] {
+            ui.selectable_value(role, r, long(r));
+        }
+    });
+    *role != before
 }
