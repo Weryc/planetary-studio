@@ -958,8 +958,12 @@ impl PlanetaryStudio {
         let picked = crate::dialog::FileDialog::new()
             .set_title(tl("Esporta immagine elaborata"))
             .set_directory(doc.path.parent().unwrap_or(Path::new(".")))
-            .set_file_name(format!("{stem}.{}", self.prefs.export_format));
-        let picked = filters.into_iter().fold(picked, |dialog, (name, extensions)| dialog.add_filter(name, extensions)).save_file();
+            .set_file_name(format!("{stem}.{}", self.prefs.export_format))
+            .add_filter(filters[0].0, filters[0].1)
+            .add_filter(filters[1].0, filters[1].1)
+            .add_filter(filters[2].0, filters[2].1)
+            .add_filter(filters[3].0, filters[3].1)
+            .save_file();
         let Some(path) = picked else { return };
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             self.prefs.export_format = ext.to_ascii_lowercase();
