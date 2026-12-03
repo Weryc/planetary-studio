@@ -107,6 +107,13 @@ pub struct Preferences {
     pub current_area: String,
     /// File format of quick exports (extension), the last one chosen.
     pub export_format: String,
+    /// Folder of the images opened last: where the image pickers start.
+    #[serde(default)]
+    pub last_open_dir: Option<PathBuf>,
+    /// Where «Esporta come…» saved last, with the folder of the image it came from: the next
+    /// export of an image from that same folder starts there (another folder: beside the image).
+    #[serde(default)]
+    pub last_export_dir: Option<(PathBuf, PathBuf)>,
     /// Added to the original's name when exporting next to it.
     pub export_suffix: String,
     /// The equipment configurations the user saved, by name.
@@ -121,6 +128,12 @@ pub struct Preferences {
     /// Keywords added to exported files' names.
     #[serde(default = "default_keywords")]
     pub export_keywords: Vec<crate::naming::NameKeyword>,
+    /// TIFF in virgola mobile a 32 bit invece che a 16 bit (stessa estensione).
+    #[serde(default)]
+    pub export_tiff_float: bool,
+    /// Nome dei file esportati nello stile di WinJUPOS, quando l'ora della ripresa è nota.
+    #[serde(default)]
+    pub export_winjupos: bool,
     /// How the levels and curves histograms are drawn.
     /// (Renamed so that settings saved while grey was the default start in colour.)
     #[serde(rename = "histogram_colour_mode")]
@@ -245,7 +258,7 @@ impl Group {
             Stage::Bxt | Stage::Deconv | Stage::Wavelet | Stage::Smart | Stage::Contrast => Group::Sharpness,
             Stage::Dering | Stage::Denoise => Group::Noise,
             Stage::Tone | Stage::Curves => Group::Tone,
-            Stage::Align | Stage::PhotoColor | Stage::Color | Stage::Mineral | Stage::SunColor => Group::Color,
+            Stage::Align | Stage::PhotoColor | Stage::Color | Stage::Mineral | Stage::Prominence | Stage::SunColor => Group::Color,
             Stage::Rings | Stage::Moons | Stage::Layers => Group::Regions,
         }
     }
@@ -263,6 +276,8 @@ pub fn relevant(stage: Stage, kind: ImageKind, mono: bool) -> bool {
         Stage::Mineral => !mono && matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
         // Solar frames are full disks or close-ups.
         Stage::SunColor => matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
+        // A whole disk, or one running off the frame (taken for a close-up).
+        Stage::Prominence => matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
         Stage::Rings => kind == ImageKind::Saturn,
         Stage::Moons => matches!(kind, ImageKind::Planet | ImageKind::Saturn),
         _ => true,
@@ -287,6 +302,7 @@ impl Default for Preferences {
             (Stage::Color, Visible),
             (Stage::Layers, Visible),
             (Stage::Mineral, Visible),
+            (Stage::Prominence, Visible),
             (Stage::SunColor, Visible),
         ]
         .into_iter()
@@ -304,8 +320,12 @@ impl Default for Preferences {
             expanded: HashSet::new(),
             current_area: Group::Sharpness.name().to_string(),
             export_format: "tif".into(),
+            last_open_dir: None,
+            last_export_dir: None,
             export_suffix: "_ps".into(),
             export_keywords: default_keywords(),
+            export_tiff_float: false,
+            export_winjupos: false,
             saved_setups: Vec::new(),
             favorite_setup: None,
             profile: Profile::default(),
@@ -342,6 +362,7 @@ pub fn stage_icon(stage: Stage) -> MaterialIcon {
         Stage::Layers => ICON_LAYERS,
         Stage::Mineral => ICON_NIGHTLIGHT,
         Stage::SunColor => ICON_WB_SUNNY,
+        Stage::Prominence => ICON_BRIGHTNESS_7,
         Stage::Rings => ICON_ORBIT,
         Stage::Moons => ICON_BUBBLE_CHART,
     }
@@ -381,6 +402,10 @@ impl Preferences {
         // Only for a colour picture of a subject with references (Jupiter, Saturn, Mars), whatever
         // the "adapt to the image" setting says.
         if stage == Stage::PhotoColor && (mono || self.subject.is_none_or(|b| ps_core::photocolor::Reference::for_body(b).is_empty())) {
+            return false;
+        }
+        // The disk + prominences composite only for the Sun, whatever "adapt to the image" says.
+        if stage == Stage::Prominence && self.subject != Some(ps_core::capture::Body::Sun) {
             return false;
         }
         self.visibility(stage) != Visibility::Hidden && (!self.adapt_to_image || relevant(stage, kind, mono))
@@ -454,6 +479,7 @@ impl Preferences {
                 Stage::PhotoColor => p.photocolor.enabled = false,
                 Stage::Mineral => p.mineral.enabled = false,
                 Stage::SunColor => p.suncolor.enabled = false,
+                Stage::Prominence => p.prominence.enabled = false,
                 Stage::Dering => p.dering.enabled = false,
                 // Listed among the masks, not as modules (see `upgraded`).
                 Stage::Rings | Stage::Moons => {}
@@ -519,7 +545,7 @@ impl SettingsWindow {
                 toggle_row(ui, &mut prefs.identify_tab_on_open, tl("Apri subito la scheda «Identifica e annota» se conosco oggetto e data"));
                 ui.add_space(theme::space::L);
                 section(ui, tl("I TUOI DATI"));
-                note(ui, tl("Compaiono nelle annotazioni stampate sull'immagine, quando i campi della scheda «Identifica e annota» sono vuoti."));
+                note(ui, tl("Compaiono nelle annotazioni stampate sull'immagine, quando i campi della scheda «Identifica e annota» sono vuoti. Il nome va anche nei metadati e nel nome WinJUPOS dei file esportati."));
                 for (label, value, hint) in [
                     (tl("Nome"), &mut prefs.profile.author, tl("Nome e cognome")),
                     (tl("Luogo"), &mut prefs.profile.location, tl("Città, paese")),

@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use ps_core::Image;
 use ps_core::mask::{self, MaskSpec, Stroke};
 use ps_core::dering::{self, AreaKey};
-use ps_core::pipeline::{Aux, DERING_MASK, Pipeline, Processor, RING_MASK, SMART_MASK, Stage, StageTiming, next_generation};
+use ps_core::pipeline::{Aux, DERING_MASK, Pipeline, Processor, RING_MASK, SMART_MASK, SUN_LIMB_MASK, Stage, StageTiming, next_generation};
 use ps_core::smart::{SmartMap, SmartView};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -198,6 +198,8 @@ enum MaskKey {
     Ring(Vec<Stroke>),
     /// The subject and its moons: depends on the source only.
     Subject,
+    /// The Sun's normalised radius from its limb: depends on the source only.
+    SunLimb,
 }
 
 /// A full-size mask and the inputs it was computed from.
@@ -405,6 +407,10 @@ impl WorkerThread {
         if ps_core::pipeline::needs_smart_mask(p) || req.smart_view != SmartView::None {
             wanted.push((SMART_MASK, MaskKey::Subject));
         }
+        // The Sun's limb: for the disk + prominences composite and while it is shown.
+        if ps_core::pipeline::needs_sun_limb(p) || req.mask_overlay == Some(SUN_LIMB_MASK) {
+            wanted.push((SUN_LIMB_MASK, MaskKey::SunLimb));
+        }
         self.masks.retain(|id, _| wanted.iter().any(|(w, _)| w == id));
         wanted
             .into_iter()
@@ -416,6 +422,7 @@ impl WorkerThread {
                         MaskKey::Dering(_) => dering::weight(&req.source, &p.dering.params),
                         MaskKey::Ring(strokes) => dering::painted(strokes, req.source.width(), req.source.height()),
                         MaskKey::Subject => mask::subject_and_moons(&req.source),
+                        MaskKey::SunLimb => ps_core::prominence::rho_plane(&req.source),
                     });
                     self.masks.insert(id, MaskEntry { key, source_gen: req.source_gen, plane, generation: next_generation() });
                 }
@@ -587,7 +594,17 @@ impl WorkerThread {
             let overlay = self
                 .overlays
                 .entry(*generation)
-                .or_insert_with(|| Arc::new(mask_overlay(plane, req.source.width(), req.source.height(), req.max_texture_side)))
+                .or_insert_with(|| {
+                    // The limb as a line, the prominences' area veiled (the plane is a radius).
+                    let view;
+                    let plane = if id == SUN_LIMB_MASK {
+                        view = ps_core::prominence::limb_view(plane);
+                        &view
+                    } else {
+                        plane.as_ref()
+                    };
+                    Arc::new(mask_overlay(plane, req.source.width(), req.source.height(), req.max_texture_side))
+                })
                 .clone();
             Some((id, overlay))
         });
@@ -863,5 +880,19 @@ mod tests {
             assert_eq!(display.pixels, old.pixels);
             assert!(Histogram::compute(&img).same_as_serial(&img));
         }
+    }
+
+    /// Un preset `.pspipe` salvato prima del composito disco + protuberanze si carica ancora,
+    /// con il passo spento.
+    #[test]
+    fn old_pipeline_files_still_load() {
+        let mut json: serde_json::Value = serde_json::to_value(Pipeline::default()).expect("json");
+        json.as_object_mut().expect("object").remove("prominence");
+        let p: Pipeline = serde_json::from_value(json).expect("old file");
+        assert!(!p.prominence.enabled);
+        assert_eq!(p.prominence.params, ps_core::prominence::ProminenceParams::default());
+        // E un passo salvato con meno campi prende i valori di partenza per gli altri.
+        let partial: ps_core::prominence::ProminenceParams = serde_json::from_str(r#"{"invert_disk": true}"#).expect("partial");
+        assert!(partial.invert_disk && partial.boost == ps_core::prominence::ProminenceParams::default().boost);
     }
 }

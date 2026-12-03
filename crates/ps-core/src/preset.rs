@@ -588,6 +588,8 @@ fn nothing_applied(p: Pipeline) -> Pipeline {
         photocolor: Module::off(crate::photocolor::PhotoColorParams::default()),
         mineral: Module::on(crate::adjust::MineralParams::neutral()),
         suncolor: Module::on(crate::suncolor::SunColorParams::neutral()),
+        // Off, but ready: switching it on gives the starting tone for the prominences.
+        prominence: Module::off(crate::prominence::ProminenceParams::default()),
         layers: p.layers,
     }
 }

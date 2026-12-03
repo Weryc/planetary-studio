@@ -88,6 +88,7 @@ Open several overlapping panels together: they are aligned, brought to the same 
 - **Anti-halo brush**: paint over a dark ring and it is measured and lifted.
 - **RGB alignment** when atmospheric dispersion can be measured, applied only if it makes the edges of the three channels coincide better.
 - **Photometric colour** for Jupiter, Saturn and Mars; false colour for the Sun.
+- **Solar disk + prominences**: the limb is found automatically (even when the Sun runs off the frame) and the faint prominences get a tone of their own, with a seamless transition and an optional inverted disk.
 - **Layer masks** with blend modes, automatic masks for rings, globe and moons.
 - **Automatic pre-processing** on opening, if you want it.
 
@@ -106,7 +107,8 @@ Open several overlapping panels together: they are aligned, brought to the same 
 **Workflow**
 - **Equipment setups**: telescope, camera, Barlow and filter saved under a name, with a favourite for new images.
 - **Comparisons**: before/after, split view, preview on a region (ROI).
-- **Formats**: opens TIFF, FITS, PNG and JPEG; exports 16-bit TIFF and PNG and 8-bit JPEG, with resizing.
+- **Formats**: opens TIFF, FITS, PNG and JPEG; exports TIFF (16-bit or 32-bit float), 32-bit float FITS, 16-bit PNG and 8-bit JPEG, with resizing.
+- **For your archive and WinJUPOS**: FITS, TIFF and PNG files carry the capture time (UT), object, equipment, filter, scale and observer, as far as they are known; optionally the file gets a WinJUPOS-style name (`2026-09-19-2215_4-Mario-RGB`).
 - **GPU acceleration** (Metal, DirectX 12, Vulkan) with automatic fallback to the processor.
 - Optional bridge to **BlurXTerminator** (command-line version).
 - Interface in English and Italian.

@@ -3,6 +3,7 @@
 
 use ps_core::i18n::tl;
 use ps_core::analysis::ImageKind;
+use ps_core::capture::Moment;
 use ps_core::pipeline::Stage;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -56,6 +57,7 @@ pub fn module_tag(stage: Stage) -> &'static str {
         Stage::Rings => tl("anelli"),
         Stage::Moons => tl("lune"),
         Stage::SunColor => tl("colore-sole"),
+        Stage::Prominence => tl("protuberanze"),
     }
 }
 
@@ -94,6 +96,24 @@ pub fn stem(source: &NameSource, keywords: &[NameKeyword]) -> String {
         // Not repeated when the base already says it (`2026-09-19-2050_3-…-Sat…`).
         if let Some(word) = word.filter(|w| !name.contains(w.as_str())) {
             name.push('_');
+            name.push_str(&word);
+        }
+    }
+    name
+}
+
+/// Il nome nello stile di WinJUPOS, `AAAA-MM-GG-hhmm_d-Osservatore-Filtro`: tempo universale,
+/// con `d` i decimi di minuto. Osservatore e filtro mancanti si saltano.
+pub fn winjupos_stem(time: &Moment, observer: &str, filter: &str) -> String {
+    // Arrotondato al decimo di minuto sull'istante intero, così il riporto arriva fino alla data.
+    const TENTHS_PER_DAY: f64 = 14_400.0;
+    let t = Moment::from_julian((time.julian() * TENTHS_PER_DAY).round() / TENTHS_PER_DAY);
+    let mut name = format!("{:04}-{:02}-{:02}-{:02}{:02}_{}", t.year, t.month, t.day, t.hour, t.minute, (t.second / 6.0).round() as u32);
+    for part in [observer, filter] {
+        // Trattini, trattini bassi e spazi separano i campi: dentro un campo non ce ne stanno.
+        let word: String = part.chars().filter(|c| c.is_alphanumeric()).collect();
+        if !word.is_empty() {
+            name.push('-');
             name.push_str(&word);
         }
     }
@@ -165,4 +185,29 @@ fn modified_time(path: &Path) -> Option<(u32, u32, u32, u32, u32)> {
 /// Without characters that file systems refuse.
 fn sanitize(s: &str) -> String {
     s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(day: u32, hour: u32, minute: u32, second: f32) -> Moment {
+        Moment { year: 2026, month: 9, day, hour, minute, second }
+    }
+
+    #[test]
+    fn winjupos_names() {
+        assert_eq!(winjupos_stem(&at(19, 22, 15, 24.0), "Mario", "RGB"), "2026-09-19-2215_4-Mario-RGB");
+        assert_eq!(winjupos_stem(&at(19, 3, 5, 0.0), "Mario Rossi-Verdi", "IR-cut"), "2026-09-19-0305_0-MarioRossiVerdi-IRcut");
+        assert_eq!(winjupos_stem(&at(19, 22, 15, 26.9), "", ""), "2026-09-19-2215_4");
+        // L'arrotondamento al decimo porta avanti minuti, ore e giorno.
+        assert_eq!(winjupos_stem(&at(19, 23, 59, 58.0), "Mario", ""), "2026-09-20-0000_0-Mario");
+        assert_eq!(winjupos_stem(&at(19, 22, 15, 33.5), "", "R"), "2026-09-19-2215_6-R");
+    }
+
+    #[test]
+    fn winjupos_name_is_read_back() {
+        let name = winjupos_stem(&at(19, 22, 15, 24.0), "Mario", "RGB");
+        assert_eq!(ps_core::capture::from_name(&name).time, Some(at(19, 22, 15, 24.0)));
+    }
 }

@@ -1663,6 +1663,59 @@ pub fn suncolor_body(ui: &mut Ui, p: &mut ps_core::suncolor::SunColorParams, sun
     ParamSlider::new(tl("Intensità"), &mut p.strength, 0.0..=1.0, 1.0).help(tl("0 = immagine com'è, 1 = colore pieno della tavolozza")).show(ui);
 }
 
+/// "Disco e protuberanze": the limb found, then the prominences' tone and the inverted disk.
+/// `show`: whether the limb is shown over the picture.
+pub fn prominence_body(ui: &mut Ui, p: &mut ps_core::prominence::ProminenceParams, source: &std::sync::Arc<ps_core::Image>, source_gen: u64, show: &mut bool) {
+    use ps_core::prominence::{Limb, ProminenceParams, find_limb};
+    hint(ui, tl("Fa emergere le protuberanze, molto più deboli del disco, con un tono a parte fuori dal lembo; dentro il disco il tono resta quello delle altre schede."));
+    ui.add_space(theme::space::S);
+    // The limb, found once per image (the worker finds it again on its own thread).
+    let id = egui::Id::unique("prominence-limb");
+    let cached = ui.ctx().data(|d| d.get_temp::<(u64, Option<Limb>)>(id)).filter(|(g, _)| *g == source_gen);
+    let limb = match cached {
+        Some((_, limb)) => limb,
+        None => {
+            let limb = find_limb(source);
+            ui.ctx().data_mut(|d| d.insert_temp(id, (source_gen, limb)));
+            limb
+        }
+    };
+    match limb {
+        Some(l) => {
+            ui.horizontal(|ui| {
+                ui.label(ICON_CHECK_CIRCLE.rich_text().color(SUCCESS));
+                note(ui, &tr!("Lembo trovato: centro {:.0}, {:.0} · raggio {:.0} px", "Limb found: centre {:.0}, {:.0} · radius {:.0} px", l.cx, l.cy, l.radius));
+            });
+            if l.visible < 0.9 {
+                note(ui, &tr!("Disco parziale: bordo misurato sul {:.0} % del cerchio.", "Partial disk: edge measured on {:.0} % of the circle.", 100.0 * l.visible));
+            }
+        }
+        None => {
+            ui.horizontal(|ui| {
+                ui.label(ICON_WARNING.rich_text().color(WARNING));
+                note(ui, tl("Lembo non trovato: serve il bordo del disco netto contro il cielo."));
+            });
+        }
+    }
+    if limb.is_some() {
+        if *show {
+            // Like the masks' tools: the overlay stays only while its switch is in view.
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(MASK_TOOLS_SHOWN), true));
+        }
+        toggle_row(ui, show, tl("Mostra il lembo")).on_hover_text(tl("In rosso il lembo trovato e, velata, la zona dove si schiariscono le protuberanze"));
+    }
+    ui.add_space(theme::space::S);
+    let d = ProminenceParams::default();
+    ParamSlider::new(tl("Schiarimento"), &mut p.boost, 0.0..=40.0, d.boost).decimals(1).help(tl("Quanto si schiarisce la luce debole fuori dal disco: 0 = come il disco")).show(ui);
+    ParamSlider::new(tl("Gamma"), &mut p.gamma, 0.3..=2.0, d.gamma).decimals(2).help(tl("Sotto 1 schiarisce di più le parti più deboli delle protuberanze")).show(ui);
+    ParamSlider::new(tl("Nero del cielo"), &mut p.black, 0.0..=0.2, d.black).decimals(3).help(tl("Quello che resta nero fuori dal disco, in frazione del salto fra cielo e lembo: alzalo se il rumore del cielo diventa grigio")).show(ui);
+    let mut feather = p.feather * 100.0;
+    ParamSlider::new(tl("Sfumatura sul lembo"), &mut feather, 0.2..=5.0, d.feather * 100.0).decimals(1).suffix(" %").help(tl("Larghezza del raccordo fra i due toni, in percentuale del raggio")).show(ui);
+    p.feather = feather / 100.0;
+    ui.add_space(theme::space::XS);
+    toggle_row(ui, &mut p.invert_disk, tl("Disco invertito")).on_hover_text(tl("Il disco in negativo e le protuberanze in positivo: il bordo del disco diventa la parte più chiara e i filamenti risaltano chiari"));
+}
+
 /// "Colore fotometrico": Jupiter's band colours carried onto a NASA map's.
 /// `body`: the picture's subject, whose references are offered.
 pub fn photocolor_body(ui: &mut Ui, p: &mut ps_core::photocolor::PhotoColorParams, body: Option<ps_core::capture::Body>) {
@@ -2578,12 +2631,22 @@ fn levels_editor(ui: &mut Ui, p: &mut ToneParams, channel: Option<usize>, layer:
 
 // ---- export ------------------------------------------------------------------------------
 
+/// In che formato si esporta: l'estensione e, per il TIFF, la profondità.
+pub struct ExportFormat<'a> {
+    pub extension: &'a mut String,
+    pub float_tiff: &'a mut bool,
+}
+
 /// What the exported file is called: an editable base name, keywords added after it, the
-/// user's suffix, and the resulting name (`stem`, without extension).
+/// user's suffix (or instead the WinJUPOS style, which needs the capture's time), and the
+/// resulting name (`stem`, without extension).
 pub struct ExportName<'a> {
     pub base: &'a mut String,
     pub keywords: &'a mut Vec<NameKeyword>,
     pub suffix: &'a mut String,
+    pub winjupos: &'a mut bool,
+    pub time_known: bool,
+    pub observer_known: bool,
     pub stem: &'a str,
 }
 
@@ -2616,60 +2679,88 @@ fn export_card(ui: &mut Ui, step: &str, icon: MaterialIcon, title: &str, body: i
 /// settings' file. `source`: the original file; `last`: the last file exported; `size`: the
 /// "Dimensione" card's content (resize on export), drawn between format and name.
 #[allow(clippy::too_many_arguments)]
-pub fn export_body(ui: &mut Ui, format: &mut String, name: &mut ExportName, source: &std::path::Path, mono: bool, last: Option<&std::path::Path>, actions: &mut Vec<PanelAction>, size: impl FnOnce(&mut Ui)) {
+pub fn export_body(ui: &mut Ui, format: ExportFormat, name: &mut ExportName, source: &std::path::Path, mono: bool, last: Option<&std::path::Path>, actions: &mut Vec<PanelAction>, size: impl FnOnce(&mut Ui)) {
     export_card(ui, "1", ICON_IMAGE, tl("Formato"), |ui| {
-        let mut picked = match format.as_str() {
+        let current = match format.extension.as_str() {
             "png" => "png",
             "jpg" | "jpeg" => "jpg",
+            "fit" | "fits" | "fts" => "fits",
+            _ if *format.float_tiff => "tif32",
             _ => "tif",
         };
-        if segmented(ui, &mut picked, &[("tif", None, tl("TIFF 16 bit")), ("png", None, tl("PNG 16 bit")), ("jpg", None, "JPEG")]) {
-            *format = picked.to_string();
+        let mut picked = current;
+        // Due righe di una stessa scelta: in una sola non starebbero nel pannello.
+        segmented(ui, &mut picked, &[("tif", None, tl("TIFF 16 bit")), ("tif32", None, tl("TIFF 32 bit float"))]);
+        segmented(ui, &mut picked, &[("fits", None, tl("FITS 32 bit")), ("png", None, tl("PNG 16 bit")), ("jpg", None, "JPEG")]);
+        if picked != current {
+            if picked.starts_with("tif") {
+                *format.float_tiff = picked == "tif32";
+                *format.extension = "tif".to_string();
+            } else {
+                *format.extension = picked.to_string();
+            }
         }
         hint(
             ui,
-            match format.as_str() {
+            match picked {
                 "jpg" => tl("8 bit, compresso: per condividere. Perde dettaglio nelle ombre."),
                 "png" => tl("16 bit senza perdite. Va bene per il web e per altri programmi."),
+                "fits" => tl("32 bit in virgola mobile, con data, strumento e filtro nell'intestazione: per l'archivio e i programmi di astronomia."),
+                "tif32" => tl("32 bit in virgola mobile, senza arrotondamenti. File grande il doppio, che non tutti i programmi aprono."),
                 _ => tl("16 bit senza perdite. Il formato da usare per ulteriori elaborazioni."),
             },
         );
-        if mono && *format == "jpg" {
+        if mono && picked == "jpg" {
             hint(ui, tl("L'immagine è in bianco e nero: il JPEG sarà in scala di grigi."));
         }
     });
     export_card(ui, "2", ICON_PHOTO_SIZE_SELECT_LARGE, tl("Dimensione"), size);
     export_card(ui, "3", ICON_EDIT, tl("Nome del file"), |ui| {
         let original = source.file_stem().and_then(|s| s.to_str()).unwrap_or(tl("immagine"));
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(name.base).desired_width(ui.available_width() - 30.0).hint_text(original));
-            if icon_button(ui, ICON_RESTART_ALT, tl("Torna al nome dell'originale")).clicked() {
-                *name.base = original.to_string();
+        toggle_row(ui, name.winjupos, tl("Nome nello stile WinJUPOS"));
+        let winjupos = *name.winjupos && name.time_known;
+        if winjupos {
+            note(ui, tl("Data e ora UT con i decimi di minuto, osservatore e filtro: AAAA-MM-GG-hhmm_d-Osservatore-Filtro."));
+            if !name.observer_known {
+                note(ui, tl("Scrivi il tuo nome in Impostazioni → I tuoi dati per averlo nel nome."));
             }
-        });
-        ui.add_space(theme::space::XS);
-        ui.label(RichText::new(tl("Aggiungi al nome")).size(theme::size::SMALL).color(TEXT_WEAK));
-        ui.horizontal_wrapped(|ui| {
-            for k in NameKeyword::ALL {
-                let mut on = name.keywords.contains(&k);
-                if ui.toggle_value(&mut on, k.label()).on_hover_text(keyword_help(k)).changed() {
-                    if on {
-                        name.keywords.push(k);
-                    } else {
-                        name.keywords.retain(|x| *x != k);
-                    }
-                }
-            }
-        });
-        if name.keywords.contains(&NameKeyword::Suffix) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tl("Suffisso")).size(theme::size::SMALL).color(TEXT_WEAK));
-                ui.add(egui::TextEdit::singleline(name.suffix).desired_width(90.0));
-            });
+        } else if *name.winjupos {
+            note(ui, tl("Manca l'ora della ripresa (log, intestazione, nome del file o «Identifica e annota»): si usa il nome qui sotto."));
         }
         ui.add_space(theme::space::XS);
+        ui.add_enabled_ui(!winjupos, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(name.base).desired_width(ui.available_width() - 30.0).hint_text(original));
+                if icon_button(ui, ICON_RESTART_ALT, tl("Torna al nome dell'originale")).clicked() {
+                    *name.base = original.to_string();
+                }
+            });
+        });
+        ui.add_space(theme::space::XS);
+        ui.add_enabled_ui(!winjupos, |ui| {
+            ui.label(RichText::new(tl("Aggiungi al nome")).size(theme::size::SMALL).color(TEXT_WEAK));
+            ui.horizontal_wrapped(|ui| {
+                for k in NameKeyword::ALL {
+                    let mut on = name.keywords.contains(&k);
+                    if ui.toggle_value(&mut on, k.label()).on_hover_text(keyword_help(k)).changed() {
+                        if on {
+                            name.keywords.push(k);
+                        } else {
+                            name.keywords.retain(|x| *x != k);
+                        }
+                    }
+                }
+            });
+            if name.keywords.contains(&NameKeyword::Suffix) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tl("Suffisso")).size(theme::size::SMALL).color(TEXT_WEAK));
+                    ui.add(egui::TextEdit::singleline(name.suffix).desired_width(90.0));
+                });
+            }
+        });
+        ui.add_space(theme::space::XS);
         // The resulting name, wrapped rather than widening the panel.
-        ui.add(egui::Label::new(RichText::new(format!("→ {}.{format}", name.stem)).size(theme::size::BODY).color(TEXT).monospace()).wrap());
+        ui.add(egui::Label::new(RichText::new(format!("→ {}.{}", name.stem, format.extension)).size(theme::size::BODY).color(TEXT).monospace()).wrap());
         hint(ui, &tr!("Nella cartella dell'originale, {}. Se il file esiste, si aggiunge un numero: niente viene sovrascritto.", "In the original's folder, {}. If the file exists, a number is added: nothing is overwritten.", source.parent().map(|p| p.display().to_string()).unwrap_or_default()));
     });
     export_card(ui, "4", ICON_IOS_SHARE, tl("Esporta"), |ui| {
