@@ -79,6 +79,7 @@ fn describe(a: &Pipeline, b: &Pipeline) -> String {
         (Stage::Layers, a.layers != b.layers),
         (Stage::Mineral, a.mineral != b.mineral),
         (Stage::SunColor, a.suncolor != b.suncolor),
+        (Stage::Prominence, a.prominence != b.prominence),
     ]
     .into_iter()
     .filter_map(|(stage, differs)| differs.then_some(stage))

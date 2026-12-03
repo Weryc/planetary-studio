@@ -252,7 +252,7 @@ impl Group {
             Stage::Bxt | Stage::Deconv | Stage::Wavelet | Stage::Smart | Stage::Contrast => Group::Sharpness,
             Stage::Dering | Stage::Denoise => Group::Noise,
             Stage::Tone | Stage::Curves => Group::Tone,
-            Stage::Align | Stage::PhotoColor | Stage::Color | Stage::Mineral | Stage::SunColor => Group::Color,
+            Stage::Align | Stage::PhotoColor | Stage::Color | Stage::Mineral | Stage::Prominence | Stage::SunColor => Group::Color,
             Stage::Rings | Stage::Moons | Stage::Layers => Group::Regions,
         }
     }
@@ -270,6 +270,8 @@ pub fn relevant(stage: Stage, kind: ImageKind, mono: bool) -> bool {
         Stage::Mineral => !mono && matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
         // Solar frames are full disks or close-ups.
         Stage::SunColor => matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
+        // A whole disk, or one running off the frame (taken for a close-up).
+        Stage::Prominence => matches!(kind, ImageKind::FullDisk | ImageKind::Surface),
         Stage::Rings => kind == ImageKind::Saturn,
         Stage::Moons => matches!(kind, ImageKind::Planet | ImageKind::Saturn),
         _ => true,
@@ -294,6 +296,7 @@ impl Default for Preferences {
             (Stage::Color, Visible),
             (Stage::Layers, Visible),
             (Stage::Mineral, Visible),
+            (Stage::Prominence, Visible),
             (Stage::SunColor, Visible),
         ]
         .into_iter()
@@ -351,6 +354,7 @@ pub fn stage_icon(stage: Stage) -> MaterialIcon {
         Stage::Layers => ICON_LAYERS,
         Stage::Mineral => ICON_NIGHTLIGHT,
         Stage::SunColor => ICON_WB_SUNNY,
+        Stage::Prominence => ICON_BRIGHTNESS_7,
         Stage::Rings => ICON_ORBIT,
         Stage::Moons => ICON_BUBBLE_CHART,
     }
@@ -390,6 +394,10 @@ impl Preferences {
         // Only for a colour picture of a subject with references (Jupiter, Saturn, Mars), whatever
         // the "adapt to the image" setting says.
         if stage == Stage::PhotoColor && (mono || self.subject.is_none_or(|b| ps_core::photocolor::Reference::for_body(b).is_empty())) {
+            return false;
+        }
+        // The disk + prominences composite only for the Sun, whatever "adapt to the image" says.
+        if stage == Stage::Prominence && self.subject != Some(ps_core::capture::Body::Sun) {
             return false;
         }
         self.visibility(stage) != Visibility::Hidden && (!self.adapt_to_image || relevant(stage, kind, mono))
@@ -463,6 +471,7 @@ impl Preferences {
                 Stage::PhotoColor => p.photocolor.enabled = false,
                 Stage::Mineral => p.mineral.enabled = false,
                 Stage::SunColor => p.suncolor.enabled = false,
+                Stage::Prominence => p.prominence.enabled = false,
                 Stage::Dering => p.dering.enabled = false,
                 // Listed among the masks, not as modules (see `upgraded`).
                 Stage::Rings | Stage::Moons => {}

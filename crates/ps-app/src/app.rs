@@ -21,7 +21,7 @@ use ps_core::mask::{MaskShape, MaskSpec, Stroke as BrushStroke};
 use ps_core::mosaic::{Mosaic, Placement};
 use ps_core::geometry::{self, Geometry};
 use ps_core::dering::DeringParams;
-use ps_core::pipeline::{Aux, LayerRole, RING_MASK, Module, Pipeline, Processor, Stage, StageTiming, next_generation};
+use ps_core::pipeline::{Aux, LayerRole, RING_MASK, Module, Pipeline, Processor, SUN_LIMB_MASK, Stage, StageTiming, next_generation};
 use ps_core::smart::SmartView;
 use ps_core::preset::{add_role_layer, auto_pipeline_with, explain, initial_pipeline, restructure};
 use ps_core::wavelet::{ScaleMode, WaveletParams};
@@ -1497,6 +1497,7 @@ impl PlanetaryStudio {
             Stage::Color => p.color.params = start.color.params,
             Stage::Mineral => p.mineral.params = start.mineral.params,
             Stage::SunColor => p.suncolor.params = start.suncolor.params,
+            Stage::Prominence => p.prominence.params = start.prominence.params,
             // Masks, not cards: nothing to reset here.
             Stage::Layers | Stage::Rings | Stage::Moons => {}
         }
@@ -1548,6 +1549,8 @@ impl PlanetaryStudio {
             Stage::Mineral => p.mineral = Module::on(Default::default()),
             // The yellow the Sun is usually pictured in, at full strength.
             Stage::SunColor => p.suncolor = Module::on(ps_core::suncolor::SunColorParams::default()),
+            // Measured on the image: the brightest prominences lifted to about three quarters of the limb.
+            Stage::Prominence => p.prominence = Module::on(ps_core::prominence::auto_params(&doc.source)),
             // The automatic settings keep the area touched up by hand.
             Stage::Dering => p.dering = Module::on(DeringParams { strength: 1.0, strokes: p.dering.params.strokes.clone(), width: p.dering.params.width, ..auto.dering.params }),
             // Masks, not cards: their recommended settings come back from the mask's editor.
@@ -2228,6 +2231,7 @@ impl PlanetaryStudio {
     fn drop_stale_selection(&mut self) {
         if let Some(id) = self.selected_layer
             && id != RING_MASK
+            && id != SUN_LIMB_MASK
             && !self.pipeline.layers.iter().any(|l| l.id == id)
         {
             (self.selected_layer, self.layer_tool, self.show_mask) = (None, LayerTool::None, false);
@@ -2822,6 +2826,7 @@ impl PlanetaryStudio {
             Stage::Color => p.color.enabled && !p.color.params.is_neutral(),
             Stage::Mineral => p.mineral.enabled && (!p.mineral.params.is_neutral() || self.document.as_ref().is_some_and(|d| d.luminance.is_some())),
             Stage::SunColor => p.suncolor.enabled && !p.suncolor.params.is_neutral(),
+            Stage::Prominence => p.prominence.enabled && !p.prominence.params.is_neutral(),
             Stage::Layers => p.layers.iter().any(|l| l.enabled && l.overrides_any()),
             Stage::Rings => role(LayerRole::Rings),
             Stage::Moons => role(LayerRole::Moons),
@@ -2988,6 +2993,19 @@ impl PlanetaryStudio {
                             Stage::SunColor => panels::module_card(ui, stage, Some(&mut pipeline.suncolor.enabled), is_active, &mut collapsed, status, |ui| {
                                 panels::suncolor_body(ui, &mut pipeline.suncolor.params, doc.capture.body == Some(ps_core::capture::Body::Sun))
                             }),
+                            Stage::Prominence => {
+                                // "Mostra il lembo" shows the limb like a mask over the picture.
+                                let shown = *selected_layer == Some(SUN_LIMB_MASK) && *show_mask;
+                                let mut show = shown;
+                                let buttons = panels::module_card(ui, stage, Some(&mut pipeline.prominence.enabled), is_active, &mut collapsed, status, |ui| {
+                                    panels::prominence_body(ui, &mut pipeline.prominence.params, &doc.source, doc.source_gen, &mut show)
+                                });
+                                if show != shown || (collapsed && shown) {
+                                    let show = show && !collapsed;
+                                    (*selected_layer, *show_mask, *layer_tool) = (show.then_some(SUN_LIMB_MASK), show, LayerTool::None);
+                                }
+                                buttons
+                            }
                         };
                         if buttons.auto {
                             actions.push(PanelAction::AutoModule(stage));
@@ -3446,7 +3464,7 @@ fn redo_shortcut() -> &'static KeyboardShortcut {
 
 fn same_but_layers(a: &Pipeline, b: &Pipeline) -> bool {
     // Spelled out field by field so that a new module cannot be forgotten here.
-    let Pipeline { align, bxt, deconv, denoise, wavelet, smart, contrast, dering, tone, curves, photocolor, color, layers: _, mineral, suncolor } = a;
+    let Pipeline { align, bxt, deconv, denoise, wavelet, smart, contrast, dering, tone, curves, photocolor, color, layers: _, mineral, suncolor, prominence } = a;
     *align == b.align
         && *bxt == b.bxt
         && *deconv == b.deconv
@@ -3461,6 +3479,7 @@ fn same_but_layers(a: &Pipeline, b: &Pipeline) -> bool {
         && *color == b.color
         && *mineral == b.mineral
         && *suncolor == b.suncolor
+        && *prominence == b.prominence
 }
 
 fn reveal(path: &Path) {

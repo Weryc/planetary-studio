@@ -56,6 +56,7 @@ pub fn module_tag(stage: Stage) -> &'static str {
         Stage::Rings => tl("anelli"),
         Stage::Moons => tl("lune"),
         Stage::SunColor => tl("colore-sole"),
+        Stage::Prominence => tl("protuberanze"),
     }
 }
 

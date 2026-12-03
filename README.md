@@ -88,6 +88,7 @@ Open several overlapping panels together: they are aligned, brought to the same 
 - **Anti-halo brush**: paint over a dark ring and it is measured and lifted.
 - **RGB alignment** when atmospheric dispersion can be measured, applied only if it makes the edges of the three channels coincide better.
 - **Photometric colour** for Jupiter, Saturn and Mars; false colour for the Sun.
+- **Solar disk + prominences**: the limb is found automatically (even when the Sun runs off the frame) and the faint prominences get a tone of their own, with a seamless transition and an optional inverted disk.
 - **Layer masks** with blend modes, automatic masks for rings, globe and moons.
 - **Automatic pre-processing** on opening, if you want it.
 

@@ -48,6 +48,7 @@ pub mod photocolor;
 mod photocolor_data;
 pub mod pipeline;
 pub mod preset;
+pub mod prominence;
 pub mod smart;
 pub mod psf;
 pub mod resample;
