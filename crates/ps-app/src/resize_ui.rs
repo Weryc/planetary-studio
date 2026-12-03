@@ -46,35 +46,28 @@ impl Default for ResizeSettings {
     }
 }
 
-const MIN_SCALE: f32 = 0.1;
-const MAX_SCALE: f32 = 16.0;
-/// No side longer than this (memory: 30000² RGB floats would be 10 GB).
-const MAX_SIDE: f32 = 24_000.0;
+use ps_core::resample::{MAX_SIDE, MIN_SCALE};
 
 impl ResizeSettings {
     fn clamp(&mut self, w: usize, h: usize) {
-        let largest = w.max(h).max(1) as f32;
-        self.scale = self.scale.clamp(MIN_SCALE, MAX_SCALE.min(MAX_SIDE / largest));
+        self.scale = resample::clamp_scale(self.scale, w, h);
     }
 
     pub fn output_size(&self, w: usize, h: usize) -> (usize, usize) {
-        (((w as f32 * self.scale).round() as usize).max(1), ((h as f32 * self.scale).round() as usize).max(1))
+        resample::output_size(w, h, self.scale)
     }
 
     /// Method and anti-halo amount actually used, and why.
     pub fn method(&self, kind: ImageKind, sun: bool) -> (Method, f32, &'static str) {
-        let (m, a, why) = resample::method_for(kind, sun);
-        (self.method.unwrap_or(m), self.anti_ringing.unwrap_or(if self.method.is_some() && !self.method.unwrap().overshoots() { 0.0 } else { a }), why)
+        resample::chosen_method(kind, sun, self.method, self.anti_ringing)
     }
 
     /// What export applies, if anything.
     pub fn params(&self, w: usize, h: usize, kind: ImageKind, sun: bool) -> Option<ResizeParams> {
-        let (ow, oh) = self.output_size(w, h);
-        if !self.enabled || (ow == w && oh == h) {
+        if !self.enabled {
             return None;
         }
-        let (method, anti_ringing, _) = self.method(kind, sun);
-        Some(ResizeParams { width: ow, height: oh, method, anti_ringing })
+        resample::params_for_scale(w, h, self.scale, kind, sun, self.method, self.anti_ringing)
     }
 }
 

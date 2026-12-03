@@ -1978,6 +1978,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps-cli"
+version = "1.0.0"
+dependencies = [
+ "ps-core",
+ "ps-io",
+ "serde_json",
+]
+
+[[package]]
 name = "ps-core"
 version = "1.0.0"
 dependencies = [

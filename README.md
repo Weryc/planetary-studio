@@ -142,6 +142,20 @@ Get the latest version from the **[Releases page](../../releases/latest)**:
 
 **Is it free?** Yes, for any noncommercial use.
 
+## Command line
+
+`ps-cli` processes images without opening the window, with the same logic as the app, on the processor only. Its messages and help are in Italian; subjects can be given in English too.
+
+```bash
+ps-cli process night/ --out ready                             # automatic pre-processing
+ps-cli process *.tif --settings jupiter.pspipe --resize 150%  # settings saved by the app
+ps-cli info night/*.tif                                       # size, subject, capture
+```
+
+Without `--out` the results go to an `elaborate/` folder beside the originals; no file is overwritten without `--overwrite`. The subject can be given with `--subject jupiter|saturn|mars|moon|sun`; `ps-cli --help` lists every option. Preferences saved by the app (such as the favourite instrument) are not read: the equipment is that of the capture log beside the file.
+
+Where it is: on macOS in `Planetary Studio.app/Contents/MacOS/ps-cli`, in the Windows zip as `ps-cli.exe`, in the Linux tar.gz (not in the AppImage). From source: `cargo run --release -p ps-cli -- --help`.
+
 ## Build from source
 
 You need [Rust](https://rustup.rs) (stable).

@@ -1020,17 +1020,7 @@ impl PlanetaryStudio {
         let when = self.identify.chosen_time().or(doc.capture.info.time);
         // The photometric colour: the subject's own references, its tilt from the time (Saturn's
         // is otherwise measured on its rings).
-        let body = doc.capture.body;
-        if let Some(b) = body
-            && p.photocolor.params.reference.body() != b
-            && let Some(first) = ps_core::photocolor::Reference::for_body(b).first()
-        {
-            p.photocolor.params.reference = *first;
-        }
-        p.photocolor.params.tilt = match body {
-            Some(ps_core::capture::Body::Saturn) => when.and_then(|t| ps_core::identify::saturn_ring_tilt(&t)).unwrap_or(0.0) as f32,
-            _ => when.map_or(0.0, |t| ps_core::moons::jupiter_tilt(&t)) as f32,
-        };
+        ps_core::develop::fill_from_capture(&mut p, doc.capture.body, when);
         p
     }
 

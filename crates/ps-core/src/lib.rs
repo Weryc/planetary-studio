@@ -18,6 +18,7 @@ pub mod saturn;
 mod saturn_data;
 mod curve_net_data;
 pub mod deconv;
+pub mod develop;
 pub mod derotation;
 pub mod denoise_net;
 pub mod dering;
