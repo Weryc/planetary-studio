@@ -38,6 +38,8 @@ const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O)
 pub(crate) const EXPORT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
 pub(crate) const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+/// Ctrl+Y, the usual redo on Windows and Linux; accepted everywhere, shown where it is the norm.
+const REDO_ALT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 const HELP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Questionmark);
 /// The platform's standard shortcut for preferences (⌘, on macOS, Ctrl+, elsewhere).
 const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
@@ -563,6 +565,21 @@ impl PlanetaryStudio {
         busy
     }
 
+    /// `dialog` starting in the folder of the images opened last (if it still exists).
+    fn in_last_dir(&self, dialog: crate::dialog::FileDialog) -> crate::dialog::FileDialog {
+        match self.prefs.last_open_dir.as_ref().filter(|d| d.is_dir()) {
+            Some(dir) => dialog.set_directory(dir),
+            None => dialog,
+        }
+    }
+
+    /// The folder of `paths` becomes where the next image picker starts.
+    fn remember_open_dir(&mut self, paths: &[PathBuf]) {
+        if let Some(dir) = paths.first().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()) {
+            self.prefs.last_open_dir = Some(dir.to_path_buf());
+        }
+    }
+
     /// A failure, in the status line (in the error colour) and in the log.
     fn report_error(&mut self, message: String) {
         ps_core::log::error("app", &message);
@@ -574,7 +591,8 @@ impl PlanetaryStudio {
         if self.busy_with_io() {
             return;
         }
-        let picked = crate::dialog::FileDialog::new()
+        let picked = self
+            .in_last_dir(crate::dialog::FileDialog::new())
             .set_title(tl("Apri immagine"))
             .add_filter(tl("Immagini astronomiche e mosaici"), &[ps_io::READ_EXTENSIONS, &[MOSAIC_EXTENSION]].concat())
             .pick_files()
@@ -585,7 +603,21 @@ impl PlanetaryStudio {
     /// One image (or saved mosaic) opens; several ask what to do with them (mosaic, derotated
     /// sum, RGB from monochrome channels…) rather than guess.
     fn open_paths(&mut self, ctx: &egui::Context, mut paths: Vec<PathBuf>) {
+        // Videos, logs with no image, settings files…: said plainly, not as a decoding error.
+        let mut problems = Vec::new();
+        paths.retain(|p| match not_openable(p) {
+            Some(why) => {
+                problems.push(why);
+                false
+            }
+            None => true,
+        });
+        if let Some(first) = problems.first() {
+            let more = problems.len() - 1;
+            self.report_error(if more == 0 { first.clone() } else { tr!("{first} (e altri {more} file non apribili)", "{first} (and {more} more files that cannot be opened)") });
+        }
         if paths.len() > 1 {
+            self.remember_open_dir(&paths);
             paths.retain(|p| !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(MOSAIC_EXTENSION)));
         }
         match paths.len() {
@@ -608,9 +640,10 @@ impl PlanetaryStudio {
 
     /// Several captures of one subject: the window that turns them into a GIF or a video.
     fn new_animation_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(paths) = crate::dialog::FileDialog::new().set_title(tr!("Riprese per l'animazione", "Shots for the animation")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tr!("Riprese per l'animazione", "Shots for the animation")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
         {
+            self.remember_open_dir(&paths);
             let body = crate::derotation_ui::named_body(&paths);
             self.animation_editor.start(ctx, paths, body);
         }
@@ -618,9 +651,10 @@ impl PlanetaryStudio {
 
     /// Pick the monochrome channels, then the window that assigns and checks them.
     fn new_mono_rgb_dialog(&mut self, ctx: &egui::Context, derotated: bool) {
-        if let Some(paths) = crate::dialog::FileDialog::new().set_title(tl("Immagini monocromatiche (R, G, B ed eventualmente L)")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Immagini monocromatiche (R, G, B ed eventualmente L)")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
         {
+            self.remember_open_dir(&paths);
             let body = crate::derotation_ui::named_body(&paths).filter(|b| crate::derotation_ui::derotates(*b));
             self.mono_rgb_editor.start(ctx, paths, derotated, body);
         }
@@ -657,9 +691,10 @@ impl PlanetaryStudio {
 
     /// Several captures of Jupiter or Saturn, whatever their names say.
     fn new_derotation_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(paths) = crate::dialog::FileDialog::new().set_title(tl("Riprese di Giove o Saturno da deruotare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Riprese di Giove o Saturno da deruotare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
         {
+            self.remember_open_dir(&paths);
             let body = crate::derotation_ui::named_body(&paths).filter(|b| crate::derotation_ui::derotates(*b));
             self.derotation_editor.start(ctx, paths, body);
         }
@@ -689,9 +724,10 @@ impl PlanetaryStudio {
 
     /// Several images: a new mosaic of them.
     fn new_mosaic_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(paths) = crate::dialog::FileDialog::new().set_title(tl("Immagini da unire in un mosaico")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Immagini da unire in un mosaico")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
         {
+            self.remember_open_dir(&paths);
             self.mosaic_editor.start(ctx, paths);
         }
     }
@@ -762,6 +798,7 @@ impl PlanetaryStudio {
             self.open_saved_mosaic(ctx, &path);
             return;
         }
+        self.remember_open_dir(std::slice::from_ref(&path));
         self.io_busy = Some(tr!("Apertura di {}…", "Opening {}…", file_name(&path)));
         let tx = self.events_tx.clone();
         let ctx = ctx.clone();
@@ -785,10 +822,14 @@ impl PlanetaryStudio {
         if self.busy_with_io() {
             return;
         }
-        let Some(doc) = &self.document else { return };
-        let Some(path) = crate::dialog::FileDialog::new().set_title(tl("Immagine mono per la luminanza")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_file() else {
+        if self.document.is_none() {
+            return;
+        }
+        let Some(path) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Immagine mono per la luminanza")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_file() else {
             return;
         };
+        self.remember_open_dir(std::slice::from_ref(&path));
+        let Some(doc) = &self.document else { return };
         self.io_busy = Some(tr!("Caricamento di {}…", "Loading {}…", file_name(&path)));
         let original = Arc::clone(&doc.original);
         let tx = self.events_tx.clone();
@@ -817,8 +858,9 @@ impl PlanetaryStudio {
 
     /// "Elabora una serie…": choose the files, then what to do with them.
     fn batch_pick(&mut self) {
-        let picked = crate::dialog::FileDialog::new().set_title(tl("Immagini da elaborare")).add_filter(tl("Immagini"), &["tif", "tiff", "png", "jpg", "jpeg", "fit", "fits"]).pick_files();
+        let picked = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Immagini da elaborare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files();
         let Some(files) = picked.filter(|f| !f.is_empty()) else { return };
+        self.remember_open_dir(&files);
         let dir = files[0].parent().map(|p| p.join("elaborate"));
         self.batch_dialog = Some(BatchDialog { files, dir, mode: if self.document.is_some() { crate::batch::Mode::Current } else { crate::batch::Mode::Preprocessed } });
     }
@@ -934,15 +976,21 @@ impl PlanetaryStudio {
         }
         let Some(doc) = &self.document else { return };
         let stem = self.export_stem();
+        // Beside the image, unless the last export of an image from this same folder went elsewhere.
+        let image_dir = doc.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let start = self.prefs.last_export_dir.as_ref().filter(|(from, to)| *from == image_dir && to.is_dir()).map_or(image_dir.clone(), |(_, to)| to.clone());
         let picked = crate::dialog::FileDialog::new()
             .set_title(tl("Esporta immagine elaborata"))
-            .set_directory(doc.path.parent().unwrap_or(Path::new(".")))
+            .set_directory(&start)
             .set_file_name(format!("{stem}.{}", self.prefs.export_format))
             .add_filter(tl("TIFF 16 bit"), &["tif", "tiff"])
             .add_filter(tl("PNG 16 bit"), &["png"])
             .add_filter("JPEG", &["jpg", "jpeg"])
             .save_file();
         let Some(path) = picked else { return };
+        if let Some(to) = path.parent() {
+            self.prefs.last_export_dir = Some((image_dir, to.to_path_buf()));
+        }
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             self.prefs.export_format = ext.to_ascii_lowercase();
         }
@@ -1972,7 +2020,7 @@ impl PlanetaryStudio {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&REDO)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&REDO) || i.consume_shortcut(&REDO_ALT)) {
             self.history.redo(&mut self.pipeline);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&UNDO)) {
@@ -2395,7 +2443,7 @@ impl PlanetaryStudio {
             (pair(&OPEN, &EXPORT), tl("Apri / esporta come…")),
             (f(&QUICK_EXPORT), tl("Esporta accanto all'originale")),
             (format!("1 … {}", AREA_KEYS.len()), tl("Schede del pannello")),
-            (pair(&UNDO, &REDO), tl("Annulla / ripeti")),
+            (pair(&UNDO, redo_shortcut()), tl("Annulla / ripeti")),
             (f(&SETTINGS), tl("Impostazioni")),
             (tl("Spazio (tieni)").to_string(), tl("Mostra l'originale")),
             (f(&SPLIT), tl("Vista divisa prima/dopo")),
@@ -2563,7 +2611,7 @@ impl PlanetaryStudio {
                 if ui.add_enabled(self.history.can_undo(), undo).on_hover_text(undo_tip.unwrap_or_default()).clicked() {
                     self.history.undo(&mut self.pipeline);
                 }
-                let redo = egui::Button::new((ICON_REDO.rich_text(), tl("Ripeti"))).shortcut_text(ctx.format_shortcut(&REDO));
+                let redo = egui::Button::new((ICON_REDO.rich_text(), tl("Ripeti"))).shortcut_text(ctx.format_shortcut(redo_shortcut()));
                 let redo_tip = self.history.redo_name().map(|n| tr!("Ripeti: {n}", "Redo: {n}"));
                 if ui.add_enabled(self.history.can_redo(), redo).on_hover_text(redo_tip.unwrap_or_default()).clicked() {
                     self.history.redo(&mut self.pipeline);
@@ -3390,6 +3438,12 @@ impl eframe::App for PlanetaryStudio {
 /// Show `path` in the system's file manager.
 /// The same settings in `a` and `b`, the masks aside. Compared in place, since this runs every
 /// frame: copying the pipelines would copy the masks' brush strokes too.
+/// The redo shortcut shown in menus and in the shortcuts window: ⇧⌘Z on macOS, Ctrl+Y elsewhere.
+/// Both work on every system.
+fn redo_shortcut() -> &'static KeyboardShortcut {
+    if cfg!(target_os = "macos") { &REDO } else { &REDO_ALT }
+}
+
 fn same_but_layers(a: &Pipeline, b: &Pipeline) -> bool {
     // Spelled out field by field so that a new module cannot be forgotten here.
     let Pipeline { align, bxt, deconv, denoise, wavelet, smart, contrast, dering, tone, curves, photocolor, color, layers: _, mineral, suncolor } = a;
@@ -3426,6 +3480,32 @@ fn reveal(path: &Path) {
     }
 }
 
+/// Why `path` cannot be opened as an image, in plain words; `None`: try it (a file with no
+/// extension may still be a FITS, recognised by its header).
+fn not_openable(path: &Path) -> Option<String> {
+    let ext = path.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
+    if ps_io::READ_EXTENSIONS.contains(&ext.as_str()) || ext == MOSAIC_EXTENSION {
+        return None;
+    }
+    let name = file_name(path);
+    Some(match ext.as_str() {
+        "ser" | "avi" | "mov" | "mp4" | "m4v" | "mkv" | "wmv" => tr!(
+            "{name} è un video: va prima impilato (AutoStakkert!, RegiStax…). Planetary Studio apre le immagini già impilate.",
+            "{name} is a video: stack it first (AutoStakkert!, RegiStax…). Planetary Studio opens stacked images."
+        ),
+        // Only reaches here with no image open (otherwise it is read for the image).
+        "txt" | "log" | "as3" | "as4" => tr!(
+            "{name} è un log di ripresa: apri prima l'immagine, poi trascinalo sopra.",
+            "{name} is a capture log: open the image first, then drop the log on it."
+        ),
+        "pspipe" => tr!(
+            "{name} contiene impostazioni: apri un'immagine, poi usa «Carica impostazioni…».",
+            "{name} holds settings: open an image, then use «Load settings…»."
+        ),
+        _ => tr!("{name}: formato non supportato. Si aprono TIFF, FITS, PNG e JPEG.", "{name}: unsupported format. Planetary Studio opens TIFF, FITS, PNG and JPEG."),
+    })
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -3453,5 +3533,27 @@ fn log_render(out: &crate::worker::Output) {
     {
         ps_core::log::info("impostazioni", &json);
         *last = json;
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn videos_logs_and_unknown_files_are_refused_in_words() {
+        for ok in ["giove.tif", "LUNA.FTS", "s.fits", "m.png", "x.jpeg", "pannelli.psmosaic", "senza_estensione"] {
+            assert_eq!(not_openable(Path::new(ok)), None, "{ok}");
+        }
+        for (file, word) in [("cattura.ser", "AutoStakkert"), ("c.AVI", "AutoStakkert"), ("ripresa.txt", "log"), ("a.pspipe", "pspipe"), ("x.bmp", "TIFF")] {
+            let why = not_openable(Path::new(file)).unwrap_or_default();
+            assert!(why.contains(word), "{file}: {why}");
+        }
+    }
+
+    #[test]
+    fn redo_answers_both_shortcuts() {
+        assert_ne!(REDO, REDO_ALT);
+        assert!(redo_shortcut() == &REDO || redo_shortcut() == &REDO_ALT);
     }
 }

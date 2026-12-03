@@ -107,6 +107,13 @@ pub struct Preferences {
     pub current_area: String,
     /// File format of quick exports (extension), the last one chosen.
     pub export_format: String,
+    /// Folder of the images opened last: where the image pickers start.
+    #[serde(default)]
+    pub last_open_dir: Option<PathBuf>,
+    /// Where «Esporta come…» saved last, with the folder of the image it came from: the next
+    /// export of an image from that same folder starts there (another folder: beside the image).
+    #[serde(default)]
+    pub last_export_dir: Option<(PathBuf, PathBuf)>,
     /// Added to the original's name when exporting next to it.
     pub export_suffix: String,
     /// The equipment configurations the user saved, by name.
@@ -304,6 +311,8 @@ impl Default for Preferences {
             expanded: HashSet::new(),
             current_area: Group::Sharpness.name().to_string(),
             export_format: "tif".into(),
+            last_open_dir: None,
+            last_export_dir: None,
             export_suffix: "_ps".into(),
             export_keywords: default_keywords(),
             saved_setups: Vec::new(),
