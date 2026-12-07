@@ -381,7 +381,7 @@ impl AnimationEditor {
                             // Keep the place in the cycle.
                             let old = self.preview.as_ref().map_or(0, |q| q.frames.len());
                             let n = p.frames.len().max(1);
-                            self.frame = if old > 0 { (self.frame * n / old).min(n - 1) } else { 0 };
+                            self.frame = (self.frame * n).checked_div(old).map_or(0, |f| f.min(n - 1));
                             self.preview = Some(p);
                             self.shown = None;
                             self.clock = ctx.input(|i| i.time);
@@ -589,13 +589,13 @@ impl AnimationEditor {
 
     fn shots_side(&mut self, ui: &mut egui::Ui) {
         ui.label(caps(&tr!("RIPRESE", "SHOTS")));
-        if self.items.is_empty() {
-            if let Some(text) = &self.busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
-                });
-            }
+        if self.items.is_empty()
+            && let Some(text) = &self.busy
+        {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
+            });
         }
         egui::ScrollArea::vertical().id_salt("animation-items").max_height(130.0).show(ui, |ui| {
             for item in &mut self.items {
