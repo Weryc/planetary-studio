@@ -349,7 +349,10 @@ impl Viewer {
         painter.rect_filled(canvas, 0.0, BG);
 
         if self.fit_pending && canvas.is_positive() {
-            let fit = (canvas.size() / self.image_size).min_elem() * 0.92;
+            // Room is kept for the bars floating over the top and bottom of the image (how it
+            // is shown, the zoom, the crop tools), so they never cover its edges.
+            let room = (canvas.size() - Vec2::new(2.0 * FIT_MARGIN.x, 2.0 * FIT_MARGIN.y)).max(canvas.size() * 0.5);
+            let fit = (room / self.image_size).min_elem();
             self.zoom = fit.clamp(MIN_ZOOM, MAX_ZOOM);
             self.pan = Vec2::ZERO;
             self.fit_pending = false;
@@ -733,6 +736,9 @@ fn pill(painter: &egui::Painter, pos: Pos2, text: &str, fill: Color32, text_colo
     painter.rect_filled(rect, CornerRadius::same(theme::radius::S), fill);
     painter.galley(rect.min + Vec2::new(6.0, 3.0), galley, text_color);
 }
+
+/// Space left around the fitted image (each side): the floating bars sit in it.
+const FIT_MARGIN: Vec2 = Vec2::new(24.0, 60.0);
 
 /// Floating bar while cropping: orientation tools, straightening, cancel/apply.
 fn crop_bar(ui: &mut egui::Ui, canvas: Rect, straighten: &mut f32) -> Option<CropAction> {

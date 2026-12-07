@@ -1597,6 +1597,8 @@ impl PlanetaryStudio {
             self.picking = None;
             doc.viewer.begin_crop();
             doc.viewer.straighten = doc.geometry.angle;
+            // The whole frame in view, its handles clear of the floating bars.
+            doc.viewer.request_fit();
         }
     }
 
@@ -3342,20 +3344,24 @@ impl eframe::App for PlanetaryStudio {
                     });
                 };
                 let mut preview = self.preview;
-                float(ui, "view-bar", canvas.center_top() + Vec2::new(0.0, 8.0), egui::Align2::CENTER_TOP, &mut |ui| {
-                    segmented(ui, &mut preview, &[(PreviewMode::Full, Some(ICON_IMAGE), tl("Intera")), (PreviewMode::Roi, Some(ICON_CROP_FREE), "ROI")]);
-                    if roi_mode {
-                        segmented(ui, &mut self.tool, &[(Tool::Pan, Some(ICON_PAN_TOOL), ""), (Tool::Roi, Some(ICON_HIGHLIGHT_ALT), "")]);
-                    }
-                    ui.add(egui::Separator::default().vertical().spacing(10.0));
-                    // While comparing, the versions take the place of before/after.
-                    let options = if self.snapshot.is_some() {
-                        vec![(Compare::OnlyA, None, "A"), (Compare::Ab, Some(ICON_VERTICAL_SPLIT), "A | B"), (Compare::After, None, "B")]
-                    } else {
-                        vec![(Compare::After, None, tl("Dopo")), (Compare::Before, None, tl("Prima")), (Compare::Split, Some(ICON_VERTICAL_SPLIT), tl("Divisa"))]
-                    };
-                    segmented(ui, &mut self.compare, &options);
-                });
+                // While cropping only the crop tools are offered: the view bar would sit on the
+                // frame's top handles.
+                if !self.cropping {
+                    float(ui, "view-bar", canvas.center_top() + Vec2::new(0.0, 8.0), egui::Align2::CENTER_TOP, &mut |ui| {
+                        segmented(ui, &mut preview, &[(PreviewMode::Full, Some(ICON_IMAGE), tl("Intera")), (PreviewMode::Roi, Some(ICON_CROP_FREE), "ROI")]);
+                        if roi_mode {
+                            segmented(ui, &mut self.tool, &[(Tool::Pan, Some(ICON_PAN_TOOL), ""), (Tool::Roi, Some(ICON_HIGHLIGHT_ALT), "")]);
+                        }
+                        ui.add(egui::Separator::default().vertical().spacing(10.0));
+                        // While comparing, the versions take the place of before/after.
+                        let options = if self.snapshot.is_some() {
+                            vec![(Compare::OnlyA, None, "A"), (Compare::Ab, Some(ICON_VERTICAL_SPLIT), "A | B"), (Compare::After, None, "B")]
+                        } else {
+                            vec![(Compare::After, None, tl("Dopo")), (Compare::Before, None, tl("Prima")), (Compare::Split, Some(ICON_VERTICAL_SPLIT), tl("Divisa"))]
+                        };
+                        segmented(ui, &mut self.compare, &options);
+                    });
+                }
                 if self.snapshot.is_some() {
                     float(ui, "compare-bar", canvas.center_bottom() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_BOTTOM, &mut |ui| {
                         ui.label(ICON_COMPARE.rich_text().color(ACCENT));
