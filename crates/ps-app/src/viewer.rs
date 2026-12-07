@@ -60,6 +60,8 @@ pub enum Tool {
 pub struct BrushView {
     /// Radius in image pixels.
     pub radius: f32,
+    /// 1 = hard edge; the soft part is between the inner circle and the outer one.
+    pub hardness: f32,
     pub erase: bool,
 }
 
@@ -125,6 +127,8 @@ pub struct ViewerOutput {
     pub crop_action: Option<CropAction>,
     /// A finished brush stroke (image coordinates).
     pub stroke: Option<Vec<[f32; 2]>>,
+    /// The stroke being painted, while it is (image coordinates).
+    pub painting: Option<Vec<[f32; 2]>>,
     /// Pixel clicked with the picker.
     pub picked: Option<(usize, usize)>,
     /// Box drawn with the probe (image coordinates).
@@ -441,6 +445,9 @@ impl Viewer {
                 None => {}
             }
         }
+        if matches!(self.drag, Some(Drag::Paint)) && !self.painting.is_empty() && !response.drag_stopped() {
+            output.painting = Some(self.painting.clone());
+        }
         if response.drag_stopped() {
             if matches!(self.drag, Some(Drag::Paint)) && !self.painting.is_empty() {
                 output.stroke = Some(std::mem::take(&mut self.painting));
@@ -644,6 +651,10 @@ impl Viewer {
             if let Some(p) = response.hover_pos().or(pointer) {
                 painter.circle_stroke(p, r, Stroke::new(1.5, Color32::BLACK));
                 painter.circle_stroke(p, r, Stroke::new(1.0, colour));
+                // Where the soft edge starts.
+                if b.hardness < 0.95 && r * b.hardness > 3.0 {
+                    painter.circle_stroke(p, r * b.hardness.max(0.05), Stroke::new(1.0, colour.gamma_multiply(0.5)));
+                }
                 painter.circle_filled(p, 1.5, colour);
             }
         }

@@ -113,3 +113,53 @@ pub fn bar(ui: &mut Ui, what: &str, brush: &mut BrushSettings, show_zone: &mut b
 pub fn panel_hint(ui: &mut Ui) {
     crate::widgets::note(ui, tl("Dipingi sull'immagine: dimensione, morbidezza e gomma sono nella barra sopra l'immagine."));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys pressed in one frame, through [`shortcuts`].
+    fn press(keys: &[(Key, Modifiers)], brush: &mut BrushSettings, zone: &mut bool) -> BarOutcome {
+        let ctx = egui::Context::default();
+        let held = keys.first().map_or(Modifiers::NONE, |k| k.1);
+        let events = std::iter::once(egui::Event::ModifiersChanged(held)).chain(keys.iter().map(|&(key, modifiers)| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })).collect();
+        let mut out = BarOutcome::default();
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| out = shortcuts(ui.ctx(), brush, zone)).textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn keys_change_the_brush() {
+        let (mut brush, mut zone) = (BrushSettings::default(), false);
+        press(&[(Key::CloseBracket, Modifiers::NONE)], &mut brush, &mut zone);
+        assert!(brush.radius > 20.0, "] enlarges: {}", brush.radius);
+        press(&[(Key::OpenBracket, Modifiers::NONE)], &mut brush, &mut zone);
+        press(&[(Key::OpenBracket, Modifiers::NONE)], &mut brush, &mut zone);
+        assert!(brush.radius < 20.0, "[ shrinks: {}", brush.radius);
+        press(&[(Key::CloseBracket, Modifiers::SHIFT)], &mut brush, &mut zone);
+        assert!(brush.hardness < 0.5, "⇧] softens: {}", brush.hardness);
+        press(&[(Key::E, Modifiers::NONE)], &mut brush, &mut zone);
+        assert!(brush.erase, "E: eraser");
+        press(&[(Key::H, Modifiers::NONE)], &mut brush, &mut zone);
+        assert!(zone, "H: zone shown");
+        assert!(!press(&[(Key::E, Modifiers::NONE)], &mut brush, &mut zone).done);
+        assert!(press(&[(Key::Escape, Modifiers::NONE)], &mut brush, &mut zone).done, "Esc: done");
+        // Never below or above the limits.
+        for _ in 0..60 {
+            press(&[(Key::CloseBracket, Modifiers::NONE)], &mut brush, &mut zone);
+        }
+        assert_eq!(brush.radius, MAX_RADIUS);
+    }
+
+    #[test]
+    fn the_bar_draws() {
+        let ctx = egui::Context::default();
+        let (mut brush, mut zone, mut strokes) = (BrushSettings::default(), true, vec![Stroke { points: vec![[1.0, 1.0]], radius: 3.0, hardness: 0.5, erase: false }]);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.horizontal(|ui| bar(ui, "anello", &mut brush, &mut zone, &mut strokes));
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(strokes.len(), 1, "drawing alone changes nothing");
+    }
+}

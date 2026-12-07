@@ -6,6 +6,7 @@ mod history;
 mod animation_ui;
 mod annotate;
 mod batch;
+mod brush;
 mod crash;
 mod choose_ui;
 mod derotation_ui;
