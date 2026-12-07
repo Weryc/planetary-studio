@@ -726,7 +726,7 @@ impl PlanetaryStudio {
 
     /// Several captures of Jupiter or Saturn, whatever their names say.
     fn new_derotation_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Riprese di Giove o Saturno da deruotare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Riprese di Giove, Saturno o Marte da deruotare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
         {
             self.remember_open_dir(&paths);
@@ -2685,13 +2685,13 @@ impl PlanetaryStudio {
                 if ui.add_enabled(io_free, egui::Button::new((ICON_GRID_VIEW.rich_text(), tl("Nuovo mosaico…")))).on_hover_text(tl("Unisci più immagini sovrapposte dello stesso soggetto (Luna, Sole…) in una sola")).clicked() {
                     self.new_mosaic_dialog(ctx);
                 }
-                if ui.add_enabled(io_free, egui::Button::new((ICON_AUTORENEW.rich_text(), tl("Derotazione…")))).on_hover_text(tl("Somma più riprese di Giove o Saturno portandole allo stesso istante con la rotazione del pianeta")).clicked() {
+                if ui.add_enabled(io_free, egui::Button::new((ICON_AUTORENEW.rich_text(), tl("Derotazione…")))).on_hover_text(tl("Somma più riprese di Giove, Saturno o Marte portandole allo stesso istante con la rotazione del pianeta")).clicked() {
                     self.new_derotation_dialog(ctx);
                 }
                 if ui.add_enabled(io_free, egui::Button::new((ICON_PALETTE.rich_text(), tl("Mono → RGB…")))).on_hover_text(tl("Unisci le immagini monocromatiche R, G, B (ed eventualmente L) in una a colori")).clicked() {
                     self.new_mono_rgb_dialog(ctx, false);
                 }
-                if ui.add_enabled(io_free, egui::Button::new((ICON_PALETTE.rich_text(), tl("Mono → RGB derotato…")))).on_hover_text(tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione di Giove o Saturno")).clicked() {
+                if ui.add_enabled(io_free, egui::Button::new((ICON_CHANGE_CIRCLE.rich_text(), tl("Mono → RGB derotato…")))).on_hover_text(tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione di Giove, Saturno o Marte")).clicked() {
                     self.new_mono_rgb_dialog(ctx, true);
                 }
                 let mosaic = self.document.as_ref().and_then(|d| d.mosaic.clone());
@@ -3183,9 +3183,9 @@ impl PlanetaryStudio {
                 ui.add_space(theme::space::L);
                 let cards = [
                     (Choice::Mosaic, ICON_GRID_VIEW, tl("Mosaico"), tl("Unisce immagini sovrapposte dello stesso soggetto (Luna, Sole…) in una sola")),
-                    (Choice::Derotation, ICON_AUTORENEW, tl("Derotazione (somma)"), tl("Somma più riprese di Giove o Saturno portandole allo stesso istante")),
+                    (Choice::Derotation, ICON_AUTORENEW, tl("Derotazione (somma)"), tl("Somma più riprese di Giove, Saturno o Marte portandole allo stesso istante")),
                     (Choice::MonoRgb, ICON_PALETTE, tl("Mono → RGB"), tl("Unisce le immagini monocromatiche R, G, B (e L) in una a colori, allineandole")),
-                    (Choice::MonoRgbDerotated, ICON_PALETTE, tl("Mono → RGB derotato"), tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione del pianeta (Giove, Saturno)")),
+                    (Choice::MonoRgbDerotated, ICON_CHANGE_CIRCLE, tl("Mono → RGB derotato"), tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione del pianeta (Giove, Saturno, Marte)")),
                     (Choice::Animation, ICON_MOVIE, tl("Animazione"), tl("Una GIF o un video fluido dalle riprese, allineate e interpolate fra l'una e l'altra")),
                     (Choice::Best, ICON_LEADERBOARD, tl("Stack migliore"), tl("Ordina gli stack della stessa sera per nitidezza e apre il migliore")),
                 ];
@@ -3348,6 +3348,7 @@ impl eframe::App for PlanetaryStudio {
         match self.derotation_editor.show(ctx) {
             Some(DerotationOutcome::Create(job)) => self.create_derotation(ctx, *job),
             Some(DerotationOutcome::Channels(job)) => self.create_mono_rgb(ctx, *job),
+            Some(DerotationOutcome::Spin(make)) => self.animation_editor.start_spin(ctx, make),
             None => {}
         }
         match self.mono_rgb_editor.show(ctx) {

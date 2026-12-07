@@ -76,11 +76,14 @@ pub struct Settings {
     pub tilt_deg: Option<f64>,
     /// Giove: la zona equatoriale gira con il Sistema I.
     pub zonal: bool,
+    /// Il lembo fissa centro e campo anche quando la rotazione viene dalle ore (canali di
+    /// Mono → RGB: i bordi devono coincidere); altrimenti decide il dettaglio.
+    pub pin_limb: bool,
 }
 
 impl Settings {
     pub fn new(body: Body) -> Settings {
-        Settings { body, reference: Reference::Mean, weigh_sharpness: true, clip: None, use_times: true, measure: true, mirrored: None, tilt_deg: None, zonal: true }
+        Settings { body, reference: Reference::Mean, weigh_sharpness: true, clip: None, use_times: true, measure: true, mirrored: None, tilt_deg: None, zonal: true, pin_limb: false }
     }
 }
 
@@ -353,6 +356,8 @@ struct Sample {
     v: f64,
     mu: f32,
     value: f32,
+    /// A rigid sample on Saturn's rings (else on the limb).
+    ring: bool,
 }
 
 /// Points of the reference frame on a grid of `step` pixels.
@@ -375,10 +380,10 @@ fn samples(prep: &Prepared, proj: &Projection, body: Body, fine: bool, step: f32
                 if let Some(p) = proj.to_globe(u, v) {
                     let (_, mu) = proj.to_plane(p);
                     let (_, lat) = lon_lat(p, proj.k);
-                    out.push(Sample { p: Some(p), lat, u, v, mu: mu as f32, value });
+                    out.push(Sample { p: Some(p), lat, u, v, mu: mu as f32, value, ring: false });
                 }
             } else if (ring || (0.97..1.12).contains(&rho)) && value != 0.0 {
-                out.push(Sample { p: None, lat: 0.0, u, v, mu: 1.0, value });
+                out.push(Sample { p: None, lat: 0.0, u, v, mu: 1.0, value, ring });
             }
             x += step;
         }
@@ -404,8 +409,14 @@ impl Pose {
     }
 }
 
+/// Weight of a rigid sample (limb, Saturn's rings) against a globe sample seen squarely.
+const RIGID: f64 = 0.7;
+/// The limb's weight when the turn is known (Saturn's rings keep theirs: sharp and reliable).
+const RIGID_LIMB_FIXED: f64 = 0.05;
+
 /// Normalised cross-correlation of the reference samples with `frame` seen through `pose`.
-fn score(samples: &[Sample], frame: &Prepared, proj: &Projection, params: &Params, zonal: bool, fine: bool, pose: &Pose) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn score(samples: &[Sample], frame: &Prepared, proj: &Projection, params: &Params, zonal: bool, fine: bool, limb: f64, pose: &Pose) -> f64 {
     let g = pose.apply(frame.globe);
     let plane = if fine { &frame.fine } else { &frame.coarse };
     let (w, h) = (frame.width, frame.height);
@@ -420,7 +431,7 @@ fn score(samples: &[Sample], frame: &Prepared, proj: &Projection, params: &Param
                 }
                 (u, v, (s.mu * mu as f32) as f64)
             }
-            None => (s.u, s.v, 0.7),
+            None => (s.u, s.v, if s.ring { RIGID } else { limb }),
         };
         let (x, y) = g.to_pixel(u, v);
         if x < 1.0 || y < 1.0 || x > w as f32 - 1.0 || y > h as f32 - 1.0 {
@@ -514,7 +525,7 @@ struct Measure {
 /// Search the frame's turn (within `range` radians around `centre`) on the coarse planes, then
 /// refine turn, field rotation and centre on the fine ones.
 #[allow(clippy::too_many_arguments)]
-fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &Params, body: Body, zonal: bool, centre: f64, range: f64, fixed_turn: bool) -> Measure {
+fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &Params, body: Body, zonal: bool, centre: f64, range: f64, fixed_turn: bool, pin_limb: bool) -> Measure {
     let r = reference.globe.radius as f64;
     let sig_c = coarse_sigma(r as f32) as f64;
     let coarse = samples(reference, proj, body, false, (sig_c / 2.5).max(1.0) as f32);
@@ -524,16 +535,20 @@ fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &P
     let step = (0.4 * sig_c / r).max(0.2f64.to_radians());
     let n = (range / step).ceil() as i64;
     let scan: Vec<(f64, f64)> = if fixed_turn || n == 0 {
-        vec![(centre, score(&coarse, frame, proj, params, zonal, false, &Pose { turn: centre, ..Default::default() }))]
+        vec![(centre, score(&coarse, frame, proj, params, zonal, false, RIGID, &Pose { turn: centre, ..Default::default() }))]
     } else {
         (-n..=n).into_par_iter().map(|k| {
             let t = centre + k as f64 * step;
-            (t, score(&coarse, frame, proj, params, zonal, false, &Pose { turn: t, ..Default::default() }))
+            (t, score(&coarse, frame, proj, params, zonal, false, RIGID, &Pose { turn: t, ..Default::default() }))
         }).collect()
     };
     let (best_t, best_v) = scan.iter().copied().fold((centre, f64::MIN), |a, b| if b.1 > a.1 { b } else { a });
     // Fine search: turn, field rotation, centre.
-    let eval = |p: &Pose| score(&fine, frame, proj, params, zonal, true, p);
+    // With the turn given (by the times) the limb only steadies the centre: the detail decides
+    // where the frame lies (in real stacks limb and detail may disagree by a pixel or two, and
+    // the sum is about the detail). Free, the limb is what tells a turn from a shift.
+    let limb = if fixed_turn && !pin_limb { RIGID_LIMB_FIXED } else { RIGID };
+    let eval = |p: &Pose| score(&fine, frame, proj, params, zonal, true, limb, p);
     let start = Pose { turn: best_t, ..Default::default() };
     let px = 1.0 / r;
     let bound_shift = 0.03 * r + 1.5;
@@ -546,7 +561,7 @@ fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &P
         0.0
     } else {
         let away = 1.5 * sig_c / r;
-        let at = |t: f64| score(&coarse, frame, proj, params, zonal, false, &Pose { turn: t, ..pose });
+        let at = |t: f64| score(&coarse, frame, proj, params, zonal, false, RIGID, &Pose { turn: t, ..pose });
         let peak = at(pose.turn);
         (peak - at(pose.turn - away).max(at(pose.turn + away))).max(0.0)
     };
@@ -561,7 +576,7 @@ fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &P
 /// in both), and the better match wins. `None` when the turns are too small or the two are too
 /// close to tell.
 #[allow(clippy::too_many_arguments)]
-fn direction_test(prepared: &[Prepared], reference: usize, timed: &[usize], rel: &(dyn Fn(usize) -> f64 + Sync), proj: &Projection, params: &Params, body: Body, zonal: bool) -> Option<bool> {
+fn direction_test(prepared: &[Prepared], reference: usize, timed: &[usize], rel: &(dyn Fn(usize) -> f64 + Sync), proj: &Projection, params: &Params, body: Body, zonal: bool, pin_limb: bool) -> Option<bool> {
     let r = prepared[reference].globe.radius as f64;
     // A turn that moves the centre of the disk by less than a pixel can't be told apart.
     let min_deg = (1.0 / r).to_degrees().max(0.3);
@@ -572,7 +587,7 @@ fn direction_test(prepared: &[Prepared], reference: usize, timed: &[usize], rel:
     let diffs: Vec<f64> = probes
         .par_iter()
         .map(|&i| {
-            let at = |sign: f64| measure(&prepared[reference], &prepared[i], proj, params, body, zonal, (sign * rel(i)).to_radians(), 0.0, true).score;
+            let at = |sign: f64| measure(&prepared[reference], &prepared[i], proj, params, body, zonal, (sign * rel(i)).to_radians(), 0.0, true, pin_limb).score;
             let (a, b) = rayon::join(|| at(1.0), || at(-1.0));
             a - b
         })
@@ -840,7 +855,7 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
         let try_sign = |t: f64| {
             let proj = Projection::new(t, base.oblateness);
             let p = Params { tilt_deg: t, ..base };
-            measure(&prepared[reference], &prepared[probe], &proj, &p, body, settings.zonal, c, r, false).score
+            measure(&prepared[reference], &prepared[probe], &proj, &p, body, settings.zonal, c, r, false, settings.pin_limb).score
         };
         let (a, b) = rayon::join(|| try_sign(tilt), || try_sign(-tilt));
         if b > a + 0.002 {
@@ -861,10 +876,10 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
             if !settings.measure {
                 // Only the centre and field rotation, at the turn the times give.
                 let pred = hours_to(i).map(|hh| omega * hh * if settings.mirrored == Some(true) { -1.0 } else { 1.0 })?;
-                return Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, pred.to_radians(), 0.0, true));
+                return Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, pred.to_radians(), 0.0, true, settings.pin_limb));
             }
             let (c, r) = range_for(i);
-            Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, c, r, false))
+            Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, c, r, false, settings.pin_limb))
         })
         .collect();
     let image_turn: Vec<Option<f64>> = measured.iter().map(|m| m.map(|m| m.pose.turn.to_degrees())).collect();
@@ -880,11 +895,15 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
     if have_times {
         let rel = |i: usize| hours_to(i).expect("timed") * omega;
         if settings.mirrored.is_none() {
-            // The direction from the measured turns when there are any, else from the moons.
-            let agree: f64 = timed_confident.iter().map(|&i| image_turn[i].unwrap_or(0.0) * rel(i)).sum();
-            if agree.abs() > 1e-6 {
-                mirrored = agree < 0.0;
-            } else if let Some(m) = settings.measure.then(|| direction_test(prepared, reference, &timed, &rel, &proj, &params0, body, settings.zonal)).flatten() {
+            // The direction from the measured turns when they clearly follow the times (the
+            // slope of measured against expected near ±1; a turn smaller than the measuring
+            // noise, a few minutes apart, would decide by chance), else from the two directions
+            // compared directly, else from the moons.
+            let (agree, expected): (f64, f64) = timed_confident.iter().fold((0.0, 0.0), |(a, e), &i| (a + image_turn[i].unwrap_or(0.0) * rel(i), e + rel(i) * rel(i)));
+            let slope = if expected > 1e-9 { agree / expected } else { 0.0 };
+            if slope.abs() > 0.5 {
+                mirrored = slope < 0.0;
+            } else if let Some(m) = settings.measure.then(|| direction_test(prepared, reference, &timed, &rel, &proj, &params0, body, settings.zonal, settings.pin_limb)).flatten() {
                 // No turn measured with confidence (little detail, or channels of different
                 // filters): the two directions compared directly at the turns the times give.
                 mirrored = m;
@@ -1029,7 +1048,7 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
             let mut pose = m.pose;
             let mut score = m.score;
             if i != reference && (pose.turn.to_degrees() - eff_turn[i]).abs() > 0.01 {
-                let again = measure(&prepared[reference], &prepared[i], &proj, &params, body, settings.zonal, eff_turn[i].to_radians(), 0.0, true);
+                let again = measure(&prepared[reference], &prepared[i], &proj, &params, body, settings.zonal, eff_turn[i].to_radians(), 0.0, true, settings.pin_limb);
                 pose = again.pose;
                 score = again.score;
             }
@@ -1083,16 +1102,16 @@ fn detail_at(img: &Image, prep: &Prepared, c: usize, s: &Seen) -> f32 {
     catmull_rom(plane, img.width(), img.height(), s.x, s.y) / prep.shading.at(c, s.mu, s.u, s.v).max(floor)
 }
 
-/// How much the derotated globe counts in each pixel of the result (`w`×`h`, drawn at `scale`
-/// on `out_globe`); the rest is the frames only aligned. 1 well inside the disk, 0 off it and on
-/// Saturn's rings in front of it, with a soft passage as wide as the blur of the images: a hard
-/// cut on the outline (or on the rings) shows as a step or a staircase, since the real edges
-/// are soft. The passage sits just inside the limb, where the derotation moves points by little
-/// and the light model is least certain, so the limb comes from the images themselves.
-pub(crate) fn globe_mask(w: usize, h: usize, scale: f32, out_globe: &Globe, proj: &Projection, rings: bool) -> Vec<f32> {
-    let r_px = (out_globe.radius * scale).max(1.0);
+/// How much the derotated globe counts in each pixel of the result (`w`×`h`, the planet's globe
+/// at `out_globe` in its pixels); the rest is the frames only aligned. 1 well inside the disk, 0
+/// off it and on Saturn's rings in front of it, with a soft passage as wide as the blur of the
+/// images: a hard cut on the outline (or on the rings) shows as a step or a staircase, since the
+/// real edges are soft. The passage sits just inside the limb, where the derotation moves points
+/// by little and the light model is least certain, so the limb comes from the images themselves.
+pub(crate) fn globe_mask(w: usize, h: usize, out_globe: &Globe, proj: &Projection, rings: bool) -> Vec<f32> {
+    let r_px = out_globe.radius.max(1.0);
     let sigma = (r_px / 150.0).max(1.0);
-    let point = |i: usize| out_globe.to_plane((i % w) as f32 / scale + 0.5 / scale, (i / w) as f32 / scale + 0.5 / scale);
+    let point = |i: usize| out_globe.to_plane((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
     // Saturn's rings in front of the globe, widened by the blur so their halo stays with them.
     let ring_zone: Vec<bool> = if rings {
         let hard: Vec<f32> = (0..w * h)
@@ -1119,25 +1138,73 @@ pub(crate) fn globe_mask(w: usize, h: usize, scale: f32, out_globe: &Globe, proj
     globe::blur(&hard, w, h, sigma).into_iter().map(|m| if m > 0.999 { 1.0 } else if m < 0.001 { 0.0 } else { m }).collect()
 }
 
+/// Dove disegnare: un riquadro di `width`×`height` pixel in cui il globo del pianeta è `globe`
+/// (centro, raggio, orientamento nei pixel del riquadro).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub width: usize,
+    pub height: usize,
+    pub globe: Globe,
+}
+
+impl View {
+    /// La griglia della ripresa `solution.grid` a `scale` (≤ 1).
+    pub fn of_grid(captures: &[Capture], solution: &Solution, scale: f32) -> Option<View> {
+        let base = captures.get(solution.grid)?.image;
+        let scale = scale.clamp(0.01, 1.0);
+        let g = solution.frames.get(solution.grid)?.globe;
+        Some(View {
+            width: ((base.width() as f32 * scale).round() as usize).max(1),
+            height: ((base.height() as f32 * scale).round() as usize).max(1),
+            globe: Globe { cx: g.cx * scale, cy: g.cy * scale, radius: g.radius * scale, angle: g.angle },
+        })
+    }
+}
+
+/// Come disegnare (oltre a dove): per la somma o per i fotogrammi di un'animazione.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look<'a> {
+    /// Sigma-clipping sul globo (da 3 riprese).
+    pub clip: Option<f32>,
+    /// Fuori dal globo vince la ripresa della griglia (le lune restano dov'erano, una sola
+    /// volta); altrimenti la media pesata delle riprese (un'animazione: le lune si muovono).
+    pub anchored: bool,
+    /// La luce da rimettere sul globo; `None` = la media delle riprese con i loro pesi.
+    pub light: Option<&'a Shading>,
+    /// Fuori dal globo ogni ripresa portata al livello di quella luce (luminosità uniforme).
+    pub even_out: bool,
+}
+
 /// La somma derotata, sulla griglia della ripresa `solution.grid` (a `scale` per un'anteprima).
 /// `clip`: sigma-clipping sul globo (da 3 riprese).
 pub fn render(captures: &[Capture], prepared: &[Prepared], solution: &Solution, scale: f32, clip: Option<f32>) -> Option<Image> {
+    let view = View::of_grid(captures, solution, scale)?;
+    render_view(captures, prepared, solution, &view, &Look { clip, anchored: true, ..Default::default() })
+}
+
+/// Le riprese all'istante della soluzione (ogni ripresa con il suo `turn_deg` e il suo peso),
+/// disegnate in `view`. Le riprese con peso 0 non contano.
+pub fn render_view(captures: &[Capture], prepared: &[Prepared], solution: &Solution, view: &View, look: &Look) -> Option<Image> {
     let grid = solution.grid;
     let base = captures.get(grid)?.image;
     let nc = base.channels().len();
-    let scale = scale.clamp(0.01, 1.0);
-    let (w, h) = (((base.width() as f32 * scale).round() as usize).max(1), ((base.height() as f32 * scale).round() as usize).max(1));
+    let (w, h) = (view.width.max(1), view.height.max(1));
     let params = &solution.params;
     let proj = Projection::new(params.tilt_deg, params.oblateness);
-    let out_globe = solution.frames[grid].globe;
-    let shading = Shading::mean(&prepared.iter().zip(&solution.frames).map(|(p, f)| (&p.shading, f.weight)).collect::<Vec<_>>())?;
-    let mask = globe_mask(w, h, scale, &out_globe, &proj, solution.body == Body::Saturn);
+    let out_globe = view.globe;
+    let mean = Shading::mean(&prepared.iter().zip(&solution.frames).map(|(p, f)| (&p.shading, f.weight)).collect::<Vec<_>>())?;
+    let shading = look.light.unwrap_or(&mean);
+    // Off the globe, each frame brought to the light's level.
+    let gains: Vec<[f32; 3]> = prepared
+        .iter()
+        .map(|p| std::array::from_fn(|c| if look.even_out { (shading.level(c) / p.shading.level(c).max(1e-6)).clamp(0.2, 5.0) } else { 1.0 }))
+        .collect();
+    let mask = globe_mask(w, h, &out_globe, &proj, solution.body == Body::Saturn);
     let mut out = vec![0.0f32; w * h * nc];
     out.par_chunks_mut(w * nc).enumerate().for_each(|(j, row)| {
         let mut samples: Vec<([f32; 3], f32)> = Vec::with_capacity(captures.len());
         for i in 0..w {
-            let (x, y) = ((i as f32 + 0.5) / scale, (j as f32 + 0.5) / scale);
-            let (u, v) = out_globe.to_plane(x, y);
+            let (u, v) = out_globe.to_plane(i as f32 + 0.5, j as f32 + 0.5);
             let on_globe = mask[j * w + i];
             let mut globe_value = [0.0f32; 3];
             let mut have_globe = false;
@@ -1161,37 +1228,45 @@ pub fn render(captures: &[Capture], prepared: &[Prepared], solution: &Solution, 
                 if !samples.is_empty() {
                     have_globe = true;
                     for c in 0..nc {
-                        globe_value[c] = combine(&samples, c, clip) * shading.at(c, proj.to_plane(p).1.max(0.0), u, v);
+                        globe_value[c] = combine(&samples, c, look.clip) * shading.at(c, proj.to_plane(p).1.max(0.0), u, v);
                     }
                 }
             }
-            // Off the globe (and the rings): only aligned; moons and anything that moves stay
-            // as in the grid frame.
+            // Off the globe (and the rings): only aligned; for a sum, moons and anything that
+            // moves stay as in the grid frame.
             let mut rigid = [0.0f32; 3];
             if on_globe < 1.0 || !have_globe {
-                let anchor: Vec<f32> = {
+                let anchor: Option<Vec<f32>> = look.anchored.then(|| {
                     let (px, py) = solution.frames[grid].globe.to_pixel(u, v);
                     let img = captures[grid].image;
-                    (0..nc).map(|c| catmull_rom(&img.channels()[c], img.width(), img.height(), px, py)).collect()
-                };
+                    (0..nc).map(|c| catmull_rom(&img.channels()[c], img.width(), img.height(), px, py) * gains[grid][c.min(2)]).collect()
+                });
                 for c in 0..nc {
                     let (mut sw, mut sv) = (0.0f32, 0.0f32);
-                    for ((cap, prep), fit) in captures.iter().zip(prepared).zip(&solution.frames) {
+                    for (k, ((cap, prep), fit)) in captures.iter().zip(prepared).zip(&solution.frames).enumerate() {
                         if fit.weight <= 0.0 {
                             continue;
                         }
                         let (px, py) = fit.globe.to_pixel(u, v);
                         let img = cap.image;
-                        let val = catmull_rom(&img.channels()[c.min(img.channels().len() - 1)], img.width(), img.height(), px, py);
+                        let val = catmull_rom(&img.channels()[c.min(img.channels().len() - 1)], img.width(), img.height(), px, py) * gains[k][c.min(2)];
                         // Values far from the grid frame's (a moon that moved) count less and
                         // less: a smooth weight, so no contour lines where a hard cut would
                         // switch between frames.
-                        let d = (val - anchor[c]) / (3.0 * prep.noise + 0.05 * anchor[c].abs());
-                        let wt = fit.weight * (-0.5 * d * d).exp();
+                        let wt = match &anchor {
+                            Some(a) => {
+                                let d = (val - a[c]) / (3.0 * prep.noise + 0.05 * a[c].abs());
+                                fit.weight * (-0.5 * d * d).exp()
+                            }
+                            None => fit.weight,
+                        };
                         sw += wt;
                         sv += wt * val;
                     }
-                    rigid[c] = if sw > 1e-6 { sv / sw } else { anchor[c] };
+                    rigid[c] = match &anchor {
+                        Some(a) if sw <= 1e-6 => a[c],
+                        _ => sv / sw.max(1e-12),
+                    };
                 }
             }
             let t = if have_globe { on_globe } else { 0.0 };
@@ -1251,10 +1326,7 @@ pub fn planet_map(captures: &[Capture], prepared: &[Prepared], solution: &Soluti
     let coverage: Vec<f32> = data.iter().skip(nc).step_by(nc + 1).copied().collect();
     let zonal = globe::zonal_means(&channels, &coverage, width, height);
     let shading = Shading::mean(&prepared.iter().zip(&solution.frames).map(|(p, f)| (&p.shading, f.weight)).collect::<Vec<_>>())?;
-    let central_longitude = match solution.moment {
-        Some(m) if params.equator_period_hours.is_some() => Some(crate::moons::jupiter_central_meridian(&m).1),
-        _ => None,
-    };
+    let central_longitude = solution.moment.and_then(|m| crate::ephemeris::central_meridian(solution.body, map_system(solution.body), &m));
     Some(PlanetMap {
         width,
         height,
@@ -1269,6 +1341,14 @@ pub fn planet_map(captures: &[Capture], prepared: &[Prepared], solution: &Soluti
         moment: solution.moment,
         mirrored: params.mirrored,
     })
+}
+
+/// Il sistema di longitudini delle mappe: Giove II, Saturno III, Marte il suo.
+pub fn map_system(body: Body) -> crate::ephemeris::System {
+    match body {
+        Body::Jupiter => crate::ephemeris::System::II,
+        _ => crate::ephemeris::System::III,
+    }
 }
 
 /// Tutto in una volta: prepara, risolve, somma a piena risoluzione.

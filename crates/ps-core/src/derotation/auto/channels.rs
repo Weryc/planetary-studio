@@ -38,7 +38,8 @@ pub fn derotate_channels(captures: &[Capture], settings: &Settings, grid: usize)
     let grid = grid.min(captures.len() - 1);
     // The instant is the plain mean: a filter's sharpness says nothing about which of them
     // matters more.
-    let settings = Settings { weigh_sharpness: false, ..*settings };
+    // The edges of all channels must fall on the same outline: the limb holds the geometry.
+    let settings = Settings { weigh_sharpness: false, pin_limb: true, ..*settings };
     let prepared = prepare_all(captures, &settings, &|_| {})?;
     let mut solution = solve(captures, &prepared, &settings)?;
     solution.grid = grid;
@@ -64,7 +65,7 @@ pub fn render_channel(captures: &[Capture], prepared: &[Prepared], solution: &So
     let fit = &solution.frames[index];
     let img = captures[index].image;
     let plane = &img.channels()[0];
-    let mask = globe_mask(w, h, 1.0, &out_globe, &proj, solution.body == Body::Saturn);
+    let mask = globe_mask(w, h, &out_globe, &proj, solution.body == Body::Saturn);
     let mut out = vec![0.0f32; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
         for (i, slot) in row.iter_mut().enumerate() {

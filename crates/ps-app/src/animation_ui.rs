@@ -1,17 +1,27 @@
-//! The animation window: several captures of one subject (typically five or six shots of
-//! Jupiter from one evening) become a smooth GIF or MP4. The captures are aligned on the disk,
-//! brought to the same brightness, ordered by time and interpolated up to 50–60 frames per
-//! second ([`ps_core::animation`]); the preview plays the result and the export writes it
-//! ([`ps_io::video`]). The window saves the file itself: nothing opens in the main view.
+//! The animation window, in two forms.
+//! - **Animation**: several captures of one subject (typically five or six shots of Jupiter
+//!   from one evening) become a smooth GIF or MP4. The captures are ordered by time, the planet
+//!   is turned between them on the globe (or the optical flow carries them) and the result is
+//!   interpolated up to 50–60 frames per second ([`ps_core::animation`]).
+//! - **Turning globe**: the map of a derotation drawn on a globe that turns, a full or half
+//!   turn or only over the longitudes seen ([`animation::Spin`]); opened from the Derotation
+//!   window.
+//!
+//! The preview plays the result (play/pause, scrub) and the export writes it
+//! ([`ps_io::video`]). The expensive part of an animation ([`Motion`]: limbs, rotations,
+//! alignment) is kept while only duration, speed or size change. The window saves the file
+//! itself: nothing opens in the main view.
 
 use crate::instrument::CaptureState;
 use crate::theme::{self, TEXT, TEXT_WEAK};
 use crate::widgets::{ParamSlider, caps, primary_button, toggle_row};
 use eframe::egui::{self, ColorImage, RichText, TextureHandle, Vec2};
 use egui_material_icons::icons::*;
-use ps_core::animation::{self, Interpolation, Options, Plan, Shot};
+use ps_core::animation::{self, Interpolation, Motion, Options, Plan, Sequence, Shot, Spin, Sweep};
 use ps_core::capture::Body;
-use ps_core::derotation::JupiterSystem;
+use ps_core::derotation::Globe;
+use ps_core::globe::PlanetMap;
+use ps_core::image::Image;
 use ps_core::tr;
 use ps_io::video::{self, FrameSource, RgbFrame};
 use rayon::prelude::*;
@@ -25,23 +35,30 @@ const PREVIEW_SIDE: usize = 320;
 /// Frame rate of the preview (the machine's drawing, not the file's).
 const PREVIEW_FPS: f32 = 25.0;
 
-/// Frames of a plan as an exporter source.
-struct PlanSource {
-    plan: Plan,
+/// Frames of a sequence as an exporter source.
+struct SequenceSource {
+    sequence: Box<dyn Sequence>,
     label: bool,
 }
 
-impl FrameSource for PlanSource {
+impl SequenceSource {
+    fn rgb(&self, k: usize) -> (usize, usize, Vec<u8>) {
+        let img = self.sequence.render(k);
+        let text = if self.label { self.sequence.moment(k).map(|m| animation::format_moment(&m)) } else { None };
+        (img.width(), img.height(), animation::to_rgb8(&img, text.as_deref()))
+    }
+}
+
+impl FrameSource for SequenceSource {
     fn len(&self) -> usize {
-        self.plan.frames()
+        self.sequence.frames()
     }
     fn size(&self) -> (usize, usize) {
-        self.plan.size()
+        self.sequence.size()
     }
     fn frame(&self, k: usize) -> RgbFrame {
-        let img = self.plan.render(k);
-        let text = if self.label { self.plan.moment(k).map(|m| animation::format_moment(&m)) } else { None };
-        RgbFrame::new(img.width(), img.height(), animation::to_rgb8(&img, text.as_deref()))
+        let (w, h, rgb) = self.rgb(k);
+        RgbFrame::new(w, h, rgb)
     }
 }
 
@@ -55,6 +72,70 @@ struct Item {
     error: Option<String>,
 }
 
+/// The turning globe's material, from the derotation window.
+#[derive(Clone)]
+pub struct SpinInput {
+    pub map: Arc<PlanetMap>,
+    /// The derotated sum (sky, moons and rings around the globe).
+    pub sum: Arc<Image>,
+    /// The globe in `sum`.
+    pub globe: Globe,
+    pub body: Body,
+    /// Where the captures came from, for the file name.
+    pub source: Option<PathBuf>,
+}
+
+/// Prepares the turning globe's material, off the UI thread.
+pub type SpinMaker = Box<dyn FnOnce() -> Option<SpinInput> + Send>;
+
+/// What a sequence is built from (moved to a worker thread).
+#[derive(Clone)]
+enum Job {
+    Shots { shots: Vec<Shot>, key: String, motion: Option<Arc<Motion>> },
+    Spin { input: SpinInput, sweep: Sweep },
+}
+
+/// A sequence and what the window shows about it.
+struct Built {
+    sequence: Box<dyn Sequence>,
+    /// The motion measured, to keep for the next preview or the export.
+    motion: Option<(String, Arc<Motion>)>,
+    info: Info,
+}
+
+#[derive(Clone, Default)]
+struct Info {
+    /// How the shots were interpolated (`None` for the turning globe).
+    mode: Option<Interpolation>,
+    mirrored: Option<bool>,
+    span_minutes: Option<f64>,
+    /// The derotation's remarks (times corrected, direction…).
+    notes: Vec<String>,
+    /// The turning globe's arc, degrees.
+    arc: Option<f64>,
+}
+
+fn build(job: Job, opts: &Options) -> Result<Built, String> {
+    match job {
+        Job::Shots { shots, key, motion } => {
+            let motion = match motion {
+                Some(m) => m,
+                None => Arc::new(Motion::new(&shots, opts).map_err(plan_error)?),
+            };
+            let info = Info { mode: Some(motion.mode()), mirrored: motion.mirrored(), span_minutes: motion.span_minutes(), notes: motion.notes(), arc: None };
+            let plan = Plan::with(Arc::clone(&motion), opts);
+            Ok(Built { sequence: Box::new(plan), motion: Some((key, motion)), info })
+        }
+        Job::Spin { input, sweep } => {
+            let spin = Spin::new(input.map, &input.sum, input.globe, input.body, opts, sweep);
+            let (a, b) = spin.turns();
+            let arc = (b - a).abs();
+            let info = Info { span_minutes: Some(arc / 360.0 * spin.period_hours() * 60.0), arc: Some(arc), ..Default::default() };
+            Ok(Built { sequence: Box::new(spin), motion: None, info })
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Format {
     Gif,
@@ -64,24 +145,26 @@ enum Format {
 enum Msg {
     Progress(String),
     Loaded { items: Vec<Item>, body: Option<Body> },
-    Preview { generation: u64, result: Result<PreviewFrames, String> },
+    SpinReady(Option<SpinInput>),
+    Preview { generation: u64, result: Result<PreviewFrames, String>, motion: Option<(String, Arc<Motion>)> },
     Exporting { done: usize, total: usize },
     Exported(Result<String, String>),
 }
 
 struct PreviewFrames {
     frames: Vec<ColorImage>,
-    mode: Interpolation,
-    mirrored: Option<bool>,
-    span_minutes: Option<f64>,
+    info: Info,
 }
 
 pub struct AnimationEditor {
     pub open: bool,
     items: Vec<Item>,
+    /// The turning globe instead of the captures, and its material once ready.
+    spin_mode: bool,
+    spin: Option<SpinInput>,
+    sweep: Sweep,
     body: Option<Body>,
     interpolation: Interpolation,
-    system: JupiterSystem,
     auto_mirror: bool,
     mirrored: bool,
     seconds: f32,
@@ -94,7 +177,9 @@ pub struct AnimationEditor {
     busy: Option<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    // The preview: what it was drawn with, its frames, the texture shown.
+    /// The motion of the enabled shots, with what it was measured for.
+    motion: Option<(String, Arc<Motion>)>,
+    // The preview: what it was drawn with, its frames, the texture shown, the playback.
     generation: u64,
     preview_running: bool,
     dirty: bool,
@@ -102,7 +187,9 @@ pub struct AnimationEditor {
     preview: Option<PreviewFrames>,
     texture: Option<TextureHandle>,
     shown: Option<usize>,
-    started: f64,
+    playing: bool,
+    frame: usize,
+    clock: f64,
     warning: Option<String>,
     // The export.
     ffmpeg: Option<std::path::PathBuf>,
@@ -117,9 +204,11 @@ impl Default for AnimationEditor {
         Self {
             open: false,
             items: Vec::new(),
+            spin_mode: false,
+            spin: None,
+            sweep: Sweep::Covered,
             body: None,
             interpolation: Interpolation::Auto,
-            system: JupiterSystem::II,
             auto_mirror: true,
             mirrored: false,
             seconds: 6.0,
@@ -132,6 +221,7 @@ impl Default for AnimationEditor {
             busy: None,
             tx,
             rx,
+            motion: None,
             generation: 0,
             preview_running: false,
             dirty: false,
@@ -139,7 +229,9 @@ impl Default for AnimationEditor {
             preview: None,
             texture: None,
             shown: None,
-            started: 0.0,
+            playing: true,
+            frame: 0,
+            clock: 0.0,
             warning: None,
             ffmpeg: None,
             exporting: None,
@@ -154,9 +246,8 @@ impl AnimationEditor {
     #[cfg(test)]
     #[allow(dead_code)] // used by app_tests.rs, kept out of the published sources
     pub(crate) fn preview_summary(&self) -> Option<(usize, Interpolation)> {
-        self.preview.as_ref().map(|p| (p.frames.len(), p.mode))
+        self.preview.as_ref().map(|p| (p.frames.len(), p.info.mode.unwrap_or(Interpolation::Globe)))
     }
-
 
     /// Open the window on these captures.
     pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, body: Option<Body>) {
@@ -200,6 +291,17 @@ impl AnimationEditor {
         });
     }
 
+    /// Open the window on the turning globe of a derotation's map, prepared by `make`.
+    pub fn start_spin(&mut self, ctx: &egui::Context, make: SpinMaker) {
+        *self = Self { open: true, spin_mode: true, ffmpeg: video::find_ffmpeg(), seconds: 8.0, ..Default::default() };
+        self.busy = Some(tr!("Preparazione del globo…", "Preparing the globe…"));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            tx.send(Msg::SpinReady(make())).ok();
+            ctx.request_repaint();
+        });
+    }
+
     fn shots(&self) -> Vec<Shot> {
         self.items.iter().filter(|i| i.enabled).filter_map(|i| i.shot.clone()).collect()
     }
@@ -209,7 +311,6 @@ impl AnimationEditor {
         Options {
             interpolation: self.interpolation,
             body: self.body,
-            system: self.system,
             mirrored: if self.auto_mirror { None } else { Some(self.mirrored) },
             seconds: self.seconds,
             fps,
@@ -220,10 +321,31 @@ impl AnimationEditor {
         }
     }
 
+    /// What the motion depends on: the shots used, the interpolation, the body, the direction.
+    fn motion_key(&self) -> String {
+        let enabled: Vec<bool> = self.items.iter().map(|i| i.enabled).collect();
+        let o = self.options(0.0, 0);
+        format!("{enabled:?}|{:?}|{:?}|{:?}", o.interpolation, o.body, o.mirrored)
+    }
+
     /// What the preview depends on.
     fn key(&self) -> String {
-        let enabled: Vec<bool> = self.items.iter().map(|i| i.enabled).collect();
-        format!("{:?}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}", self.options(PREVIEW_FPS, PREVIEW_SIDE), self.label, self.items.len(), self.auto_mirror, self.mirrored, self.seconds, self.ping_pong, self.crop, enabled, self.system)
+        format!("{}|{:?}|{}|{:?}|{}", self.motion_key(), self.options(PREVIEW_FPS, PREVIEW_SIDE), self.label, self.sweep, self.spin_mode)
+    }
+
+    /// What to build a sequence from, now.
+    fn job(&self) -> Result<Job, String> {
+        if self.spin_mode {
+            let input = self.spin.as_ref().ok_or_else(|| tr!("La mappa del pianeta non si è potuta preparare.", "The planet's map could not be prepared."))?;
+            return Ok(Job::Spin { input: input.clone(), sweep: self.sweep });
+        }
+        let shots = self.shots();
+        if shots.len() < 2 {
+            return Err(tr!("Servono almeno due immagini.", "At least two images are needed."));
+        }
+        let key = self.motion_key();
+        let motion = self.motion.as_ref().filter(|(k, _)| *k == key).map(|(_, m)| Arc::clone(m));
+        Ok(Job::Shots { shots, key, motion })
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -236,17 +358,33 @@ impl AnimationEditor {
                     self.busy = None;
                     self.dirty = true;
                 }
-                Msg::Preview { generation, result } => {
+                Msg::SpinReady(input) => {
+                    self.busy = None;
+                    self.dirty = true;
+                    if input.is_none() {
+                        self.warning = Some(tr!("La mappa del pianeta non si è potuta preparare.", "The planet's map could not be prepared."));
+                    }
+                    self.body = input.as_ref().map(|i| i.body);
+                    self.spin = input;
+                }
+                Msg::Preview { generation, result, motion } => {
                     self.preview_running = false;
+                    if motion.is_some() {
+                        self.motion = motion;
+                    }
                     if generation != self.generation {
                         continue;
                     }
                     match result {
                         Ok(p) => {
                             self.warning = None;
+                            // Keep the place in the cycle.
+                            let old = self.preview.as_ref().map_or(0, |q| q.frames.len());
+                            let n = p.frames.len().max(1);
+                            self.frame = (self.frame * n).checked_div(old).map_or(0, |f| f.min(n - 1));
                             self.preview = Some(p);
                             self.shown = None;
-                            self.started = ctx.input(|i| i.time);
+                            self.clock = ctx.input(|i| i.time);
                         }
                         Err(why) => {
                             self.warning = Some(why);
@@ -278,46 +416,61 @@ impl AnimationEditor {
             return;
         }
         self.dirty = false;
-        let shots = self.shots();
         let generation = self.generation;
-        if shots.len() < 2 {
-            self.preview = None;
-            self.warning = Some(tr!("Servono almeno due immagini.", "At least two images are needed."));
-            return;
-        }
+        let job = match self.job() {
+            Ok(job) => job,
+            Err(why) => {
+                self.preview = None;
+                self.warning = Some(why);
+                return;
+            }
+        };
         self.preview_running = true;
         let (opts, label, tx, ctx) = (self.options(PREVIEW_FPS, PREVIEW_SIDE), self.label, self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = Plan::new(&shots, &opts).map_err(plan_error).map(|plan| {
-                let frames: Vec<ColorImage> = (0..plan.frames())
-                    .into_par_iter()
-                    .map(|k| {
-                        let img = plan.render(k);
-                        let text = if label { plan.moment(k).map(|m| animation::format_moment(&m)) } else { None };
-                        ColorImage::from_rgb([img.width(), img.height()], &animation::to_rgb8(&img, text.as_deref()))
-                    })
-                    .collect();
-                PreviewFrames { frames, mode: plan.mode(), mirrored: plan.mirrored(), span_minutes: plan.span_minutes() }
-            });
-            tx.send(Msg::Preview { generation, result }).ok();
+            let (result, motion) = match build(job, &opts) {
+                Ok(built) => {
+                    let source = SequenceSource { sequence: built.sequence, label };
+                    let frames = (0..source.len())
+                        .into_par_iter()
+                        .map(|k| {
+                            let (w, h, rgb) = source.rgb(k);
+                            ColorImage::from_rgb([w, h], &rgb)
+                        })
+                        .collect();
+                    (Ok(PreviewFrames { frames, info: built.info }), built.motion)
+                }
+                Err(why) => (Err(why), None),
+            };
+            tx.send(Msg::Preview { generation, result, motion }).ok();
             ctx.request_repaint();
         });
     }
 
     /// Ask where to save, then write the file off the UI thread.
     fn export(&mut self, ctx: &egui::Context, format: Format) {
-        let first = self.items.iter().find(|i| i.enabled).map(|i| i.path.clone());
+        let first = match &self.spin {
+            Some(s) => s.source.clone(),
+            None => self.items.iter().find(|i| i.enabled).map(|i| i.path.clone()),
+        };
         let stem = first.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("animazione");
+        let what = if self.spin_mode { tr!("globo", "globe") } else { tr!("animazione", "animation") };
         let (ext, name) = match format {
             Format::Gif => ("gif", tr!("GIF animata", "Animated GIF")),
             Format::Mp4 => ("mp4", tr!("Video MP4", "MP4 video")),
         };
-        let mut dialog = crate::dialog::FileDialog::new().set_title(tr!("Salva l'animazione", "Save the animation")).add_filter(name, &[ext]).set_file_name(format!("{stem}_{}.{ext}", tr!("animazione", "animation")));
+        let mut dialog = crate::dialog::FileDialog::new().set_title(tr!("Salva l'animazione", "Save the animation")).add_filter(name, &[ext]).set_file_name(format!("{stem}_{what}.{ext}"));
         if let Some(dir) = first.as_ref().and_then(|p| p.parent()) {
             dialog = dialog.set_directory(dir);
         }
         let Some(path) = dialog.save_file() else { return };
-        let shots = self.shots();
+        let job = match self.job() {
+            Ok(job) => job,
+            Err(why) => {
+                self.message = Some((false, why));
+                return;
+            }
+        };
         let fps = match format {
             Format::Gif => self.fps.min(video::GIF_MAX_FPS),
             Format::Mp4 => self.fps,
@@ -330,9 +483,9 @@ impl AnimationEditor {
         self.message = None;
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
-                let plan = Plan::new(&shots, &opts).map_err(plan_error)?;
-                let (w, h, n) = (plan.size().0, plan.size().1, plan.frames());
-                let source = PlanSource { plan, label };
+                let built = build(job, &opts)?;
+                let source = SequenceSource { sequence: built.sequence, label };
+                let ((w, h), n) = (source.size(), source.len());
                 let mut progress = |done: usize, total: usize| {
                     tx.send(Msg::Exporting { done, total }).ok();
                     ctx.request_repaint();
@@ -367,7 +520,8 @@ impl AnimationEditor {
         self.receive(ctx);
         self.refresh_preview(ctx);
         let mut open = self.open;
-        crate::widgets::window(ctx, &tr!("Animazione", "Animation")).open(&mut open).default_size([780.0, 560.0]).min_size([640.0, 420.0]).show(ctx, |ui| {
+        let title = if self.spin_mode { tr!("Globo che ruota", "Turning globe") } else { tr!("Animazione", "Animation") };
+        crate::widgets::window(ctx, &title).open(&mut open).default_size([780.0, 600.0]).min_size([640.0, 440.0]).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
@@ -383,14 +537,65 @@ impl AnimationEditor {
     }
 
     fn side(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(caps(&tr!("RIPRESE", "SHOTS")));
-        if self.items.is_empty() {
-            if let Some(text) = &self.busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
-                });
+        if self.spin_mode {
+            self.spin_side(ui);
+        } else {
+            self.shots_side(ui);
+        }
+
+        ui.add_space(theme::space::M);
+        ui.label(caps(&tr!("USCITA", "OUTPUT")));
+        ParamSlider::new(&tr!("Durata", "Duration"), &mut self.seconds, 1.0..=30.0, 6.0).decimals(1).suffix(" s").help(&tr!("Durata di un ciclo completo (andata e ritorno se è attivo)", "Length of one whole cycle (there and back when that is on)")).show(ui);
+        ParamSlider::new(&tr!("Fotogrammi/s", "Frames/s"), &mut self.fps, 10.0..=60.0, 50.0).decimals(0).help(&tr!("La GIF arriva a 50 al secondo, il formato non permette di più; l'MP4 usa il valore scelto", "A GIF goes up to 50 a second, the format allows no more; the MP4 uses the chosen value")).show(ui);
+        let mut size = self.size as f32;
+        if ParamSlider::new(&tr!("Dimensione", "Size"), &mut size, 200.0..=1200.0, 600.0).decimals(0).suffix(" px").help(&tr!("Lato maggiore: non supera quello delle immagini originali", "Longest side: it never exceeds the original images'")).show(ui) {
+            self.size = size.round() as usize;
+        }
+        let back = if self.spin_mode { tr!("Dopo l'ultimo fotogramma torna indietro invece di ricominciare", "After the last frame it goes back instead of starting again") } else { tr!("Dopo l'ultima ripresa torna indietro invece di ricominciare dalla prima", "After the last shot it goes back instead of starting again from the first") };
+        toggle_row(ui, &mut self.ping_pong, tr!("Avanti e indietro", "Ping-pong")).on_hover_text(back);
+        toggle_row(ui, &mut self.crop, tr!("Ritaglia sul pianeta", "Crop on the planet")).on_hover_text(tr!("Centra il pianeta e taglia il cielo attorno", "Centres the planet and trims the sky around it"));
+        if !self.spin_mode {
+            toggle_row(ui, &mut self.brightness, tr!("Uniforma la luminosità", "Even out the brightness")).on_hover_text(tr!("Porta il disco di ogni ripresa allo stesso livello", "Brings each shot's disk to the same level"));
+        }
+        toggle_row(ui, &mut self.label, tr!("Data e ora in sovrimpressione", "Date and time overlay")).on_hover_text(tr!("Scrive l'ora (UT) del fotogramma in basso a sinistra", "Writes the frame's time (UT) at the bottom left"));
+
+        ui.add_space(theme::space::L);
+        let ready = self.preview.is_some() && self.exporting.is_none();
+        let gif = primary_button(Some(ICON_GIF), &tr!("Salva GIF…", "Save GIF…")).min_size(Vec2::new(ui.available_width(), 32.0));
+        if ui.add_enabled(ready, gif).on_hover_text(tr!("Animazione ciclica fino a 50 fotogrammi al secondo", "A looping animation of up to 50 frames a second")).clicked() {
+            self.export(ctx, Format::Gif);
+        }
+        ui.add_space(theme::space::XS);
+        let mp4 = egui::Button::new((ICON_MOVIE.rich_text(), tr!("Salva MP4…", "Save MP4…"))).min_size(Vec2::new(ui.available_width(), 32.0));
+        let response = ui.add_enabled(ready && self.ffmpeg.is_some(), mp4);
+        if self.ffmpeg.is_none() {
+            response.on_disabled_hover_text(no_ffmpeg());
+            ui.label(RichText::new(no_ffmpeg()).size(theme::size::SMALL).color(theme::WARNING));
+        } else if response.on_hover_text(tr!("Video H.264, fluido a 60 fotogrammi al secondo", "H.264 video, smooth at 60 frames a second")).clicked() {
+            self.export(ctx, Format::Mp4);
+        }
+        if let Some((done, total)) = self.exporting {
+            ui.add_space(theme::space::S);
+            ui.add(egui::ProgressBar::new(if total == 0 { 0.0 } else { done as f32 / total as f32 }).text(tr!("Scrittura {done}/{total}", "Writing {done}/{total}")));
+            if ui.button(tr!("Annulla", "Cancel")).clicked() {
+                self.cancel.store(true, Ordering::Relaxed);
             }
+        }
+        if let Some((ok, text)) = &self.message {
+            ui.add_space(theme::space::S);
+            ui.add(egui::Label::new(RichText::new(text).size(theme::size::SMALL).color(if *ok { TEXT } else { theme::DANGER })).wrap());
+        }
+    }
+
+    fn shots_side(&mut self, ui: &mut egui::Ui) {
+        ui.label(caps(&tr!("RIPRESE", "SHOTS")));
+        if self.items.is_empty()
+            && let Some(text) = &self.busy
+        {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
+            });
         }
         egui::ScrollArea::vertical().id_salt("animation-items").max_height(130.0).show(ui, |ui| {
             for item in &mut self.items {
@@ -419,76 +624,56 @@ impl AnimationEditor {
         crate::panels::hint(
             ui,
             &match self.interpolation {
-                Interpolation::Auto => tr!("Giove e Saturno con l'ora di ogni ripresa: la rotazione del pianeta. Altrimenti il flusso ottico.", "Jupiter and Saturn with the time of each shot: the planet's rotation. Otherwise optical flow."),
-                Interpolation::Globe => tr!("Fra due riprese il pianeta gira davvero, di quanto dice il periodo di rotazione: serve l'ora di ogni ripresa.", "Between two shots the planet really turns, by what the rotation period says: the time of each shot is needed."),
+                Interpolation::Auto => tr!("Giove, Saturno e Marte: il pianeta gira davvero fra una ripresa e l'altra. Altrimenti il flusso ottico.", "Jupiter, Saturn and Mars: the planet really turns between one shot and the next. Otherwise optical flow."),
+                Interpolation::Globe => tr!("Fra due riprese il pianeta gira sul globo come nella derotazione: la rotazione viene dalle ore o, se mancano, dalle immagini stesse.", "Between two shots the planet turns on the globe as in the derotation: the rotation comes from the times or, without them, from the images themselves."),
                 Interpolation::Flow => tr!("Il movimento dei dettagli viene stimato fra le immagini e seguito: per la Luna, il Sole, o riprese senza ora.", "The motion of the details is estimated between images and followed: for the Moon, the Sun, or shots without a time."),
                 Interpolation::Fade => tr!("Solo una dissolvenza fra le immagini.", "Just a cross-fade between the images."),
             },
         );
-        if matches!(self.interpolation, Interpolation::Auto | Interpolation::Globe) && self.body == Some(Body::Jupiter) {
-            let (s2, s1) = (tr!("Sistema II", "System II"), tr!("Sistema I", "System I"));
-            crate::widgets::segmented(ui, &mut self.system, &[(JupiterSystem::II, None, s2.as_str()), (JupiterSystem::I, None, s1.as_str())]);
-        }
         if matches!(self.interpolation, Interpolation::Auto | Interpolation::Globe) {
-            toggle_row(ui, &mut self.auto_mirror, tr!("Verso di rotazione automatico", "Automatic rotation direction")).on_hover_text(tr!("Prova i due versi e tiene quello che fa coincidere meglio le riprese", "Tries both directions and keeps the one that makes the shots agree best"));
+            toggle_row(ui, &mut self.auto_mirror, tr!("Verso di rotazione automatico", "Automatic rotation direction")).on_hover_text(tr!("Dalle ore e dalle immagini; altrimenti scegli se l'immagine è specchiata", "From the times and the images; otherwise choose whether the image is mirrored"));
             ui.add_enabled_ui(!self.auto_mirror, |ui| {
                 toggle_row(ui, &mut self.mirrored, tr!("Immagine specchiata", "Mirrored image"));
             });
         }
+    }
 
-        ui.add_space(theme::space::M);
-        ui.label(caps(&tr!("USCITA", "OUTPUT")));
-        ParamSlider::new(&tr!("Durata", "Duration"), &mut self.seconds, 1.0..=30.0, 6.0).decimals(1).suffix(" s").help(&tr!("Durata di un ciclo completo (andata e ritorno se è attivo)", "Length of one whole cycle (there and back when that is on)")).show(ui);
-        ParamSlider::new(&tr!("Fotogrammi/s", "Frames/s"), &mut self.fps, 10.0..=60.0, 50.0).decimals(0).help(&tr!("La GIF arriva a 50 al secondo, il formato non permette di più; l'MP4 usa il valore scelto", "A GIF goes up to 50 a second, the format allows no more; the MP4 uses the chosen value")).show(ui);
-        let mut size = self.size as f32;
-        if ParamSlider::new(&tr!("Dimensione", "Size"), &mut size, 200.0..=1200.0, 600.0).decimals(0).suffix(" px").help(&tr!("Lato maggiore: non supera quello delle immagini originali", "Longest side: it never exceeds the original images'")).show(ui) {
-            self.size = size.round() as usize;
+    fn spin_side(&mut self, ui: &mut egui::Ui) {
+        ui.label(caps(&tr!("ROTAZIONE", "ROTATION")));
+        if let Some(text) = &self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
+            });
         }
-        for (flag, text, help) in [
-            (&mut self.ping_pong, tr!("Avanti e indietro", "Ping-pong"), tr!("Dopo l'ultima ripresa torna indietro invece di ricominciare dalla prima", "After the last shot it goes back instead of starting again from the first")),
-            (&mut self.crop, tr!("Ritaglia sul pianeta", "Crop on the planet"), tr!("Centra il pianeta e taglia il cielo attorno", "Centres the planet and trims the sky around it")),
-            (&mut self.brightness, tr!("Uniforma la luminosità", "Even out the brightness"), tr!("Porta il disco di ogni ripresa allo stesso livello", "Brings each shot's disk to the same level")),
-            (&mut self.label, tr!("Data e ora in sovrimpressione", "Date and time overlay"), tr!("Scrive l'ora (UT) della ripresa in basso a sinistra", "Writes the capture time (UT) at the bottom left")),
-        ] {
-            toggle_row(ui, flag, text).on_hover_text(help);
-        }
-
-        ui.add_space(theme::space::L);
-        let ready = self.shots().len() >= 2 && self.preview.is_some() && self.exporting.is_none();
-        let gif = primary_button(Some(ICON_GIF), &tr!("Salva GIF…", "Save GIF…")).min_size(Vec2::new(ui.available_width(), 32.0));
-        if ui.add_enabled(ready, gif).on_hover_text(tr!("Animazione ciclica fino a 50 fotogrammi al secondo", "A looping animation of up to 50 frames a second")).clicked() {
-            self.export(ctx, Format::Gif);
-        }
-        ui.add_space(theme::space::XS);
-        let mp4 = egui::Button::new((ICON_MOVIE.rich_text(), tr!("Salva MP4…", "Save MP4…"))).min_size(Vec2::new(ui.available_width(), 32.0));
-        let response = ui.add_enabled(ready && self.ffmpeg.is_some(), mp4);
-        if self.ffmpeg.is_none() {
-            response.on_disabled_hover_text(no_ffmpeg());
-            ui.label(RichText::new(no_ffmpeg()).size(theme::size::SMALL).color(theme::WARNING));
-        } else if response.on_hover_text(tr!("Video H.264, fluido a 60 fotogrammi al secondo", "H.264 video, smooth at 60 frames a second")).clicked() {
-            self.export(ctx, Format::Mp4);
-        }
-        if let Some((done, total)) = self.exporting {
-            ui.add_space(theme::space::S);
-            ui.add(egui::ProgressBar::new(if total == 0 { 0.0 } else { done as f32 / total as f32 }).text(tr!("Scrittura {done}/{total}", "Writing {done}/{total}")));
-            if ui.button(tr!("Annulla", "Cancel")).clicked() {
-                self.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-        if let Some((ok, text)) = &self.message {
-            ui.add_space(theme::space::S);
-            ui.add(egui::Label::new(RichText::new(text).size(theme::size::SMALL).color(if *ok { TEXT } else { theme::DANGER })).wrap());
-        }
+        let (full, half, seen) = (tr!("Giro intero", "Full turn"), tr!("Mezzo giro", "Half turn"), tr!("Parte vista", "Seen part"));
+        crate::widgets::segmented(ui, &mut self.sweep, &[(Sweep::Covered, None, seen.as_str()), (Sweep::Half, None, half.as_str()), (Sweep::Full, None, full.as_str())]);
+        crate::panels::hint(
+            ui,
+            &match self.sweep {
+                Sweep::Covered => tr!("Il globo gira avanti e indietro solo sulle longitudini riprese.", "The globe turns back and forth over the longitudes captured only."),
+                Sweep::Half => tr!("Un quarto di giro prima e dopo l'istante della derotazione.", "A quarter turn before and after the derotation's instant."),
+                Sweep::Full => tr!("Un giro intero: le longitudini mai riprese sfumano verso la media della loro latitudine, più scura.", "A whole turn: the longitudes never captured fade towards their latitude's mean, darker."),
+            },
+        );
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let side = (ui.available_width().min(ui.available_height())).clamp(240.0, 480.0);
+        let side = (ui.available_width().min(ui.available_height() - 90.0)).clamp(240.0, 480.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
         ui.painter().rect_filled(rect, egui::CornerRadius::same(theme::radius::M), egui::Color32::BLACK);
         if let Some(p) = &self.preview {
             let n = p.frames.len().max(1);
-            let t = ctx.input(|i| i.time) - self.started;
-            let k = ((t * PREVIEW_FPS as f64) as usize) % n;
+            let now = ctx.input(|i| i.time);
+            if self.playing {
+                let steps = ((now - self.clock) * PREVIEW_FPS as f64).floor();
+                if steps >= 1.0 {
+                    self.frame = (self.frame + steps as usize) % n;
+                    self.clock += steps / PREVIEW_FPS as f64;
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            }
+            let k = self.frame.min(n - 1);
             if self.shown != Some(k) {
                 match &mut self.texture {
                     Some(tex) => tex.set(p.frames[k].clone(), egui::TextureOptions::LINEAR),
@@ -502,7 +687,24 @@ impl AnimationEditor {
                 let r = egui::Rect::from_center_size(rect.center(), Vec2::new(w as f32 * scale, h as f32 * scale));
                 ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            if self.preview_running || self.dirty {
+                ui.put(egui::Rect::from_min_size(rect.right_top() + Vec2::new(-30.0, 6.0), Vec2::splat(20.0)), egui::Spinner::new());
+            }
+            // Play/pause and scrub.
+            ui.add_space(theme::space::XS);
+            ui.horizontal(|ui| {
+                let (icon, tip) = if self.playing { (ICON_PAUSE, tr!("Pausa", "Pause")) } else { (ICON_PLAY_ARROW, tr!("Riproduci", "Play")) };
+                if ui.button(icon).on_hover_text(tip).clicked() {
+                    self.playing = !self.playing;
+                    self.clock = now;
+                }
+                let mut f = self.frame;
+                ui.spacing_mut().slider_width = (side - 44.0).max(80.0);
+                if ui.add(egui::Slider::new(&mut f, 0..=n - 1).show_value(false)).changed() {
+                    self.frame = f;
+                    self.playing = false;
+                }
+            });
         } else if self.busy.is_some() || self.preview_running || self.dirty {
             ui.put(egui::Rect::from_center_size(rect.center(), Vec2::splat(24.0)), egui::Spinner::new());
         }
@@ -510,23 +712,31 @@ impl AnimationEditor {
         if let Some(why) = &self.warning {
             ui.add(egui::Label::new(RichText::new(why).size(theme::size::SMALL).color(theme::WARNING)).wrap());
         } else if let Some(p) = &self.preview {
-            let mode = match p.mode {
-                Interpolation::Globe => tr!("rotazione del globo", "globe rotation"),
-                Interpolation::Flow => tr!("flusso ottico", "optical flow"),
-                _ => tr!("dissolvenza", "cross-fade"),
+            let mut text = match (p.info.mode, p.info.arc) {
+                (_, Some(arc)) => tr!("giro di {arc:.0}°", "a {arc:.0}° turn"),
+                (Some(mode), None) => {
+                    let mode = match mode {
+                        Interpolation::Globe => tr!("rotazione del globo", "globe rotation"),
+                        Interpolation::Flow => tr!("flusso ottico", "optical flow"),
+                        _ => tr!("dissolvenza", "cross-fade"),
+                    };
+                    tr!("{} riprese · {mode}", "{} shots · {mode}", self.shots().len())
+                }
+                (None, None) => String::new(),
             };
-            let mut text = tr!("{} riprese · {mode}", "{} shots · {mode}", self.shots().len());
-            if let Some(m) = p.span_minutes {
-                text += &tr!(" · {m:.0} min", " · {m:.0} min");
+            if let Some(m) = p.info.span_minutes {
+                text += &tr!(" · {m:.0} min di rotazione", " · {m:.0} min of rotation");
             }
-            if let Some(mirrored) = p.mirrored {
-                text += &if mirrored { tr!(" · rotazione da destra a sinistra", " · turning right to left") } else { String::new() };
+            if p.info.mirrored == Some(true) {
+                text += &tr!(" · immagine specchiata", " · mirrored image");
             }
             ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
+            for note in &p.info.notes {
+                ui.add(egui::Label::new(RichText::new(note).size(theme::size::SMALL).color(TEXT_WEAK)).wrap());
+            }
             let fps = if self.fps > video::GIF_MAX_FPS { format!("{} / {}", video::GIF_MAX_FPS, self.fps.round()) } else { format!("{}", self.fps.round()) };
             let frames = (self.seconds * self.fps).round() as usize;
-            ui.label(RichText::new(tr!("≈ {frames} fotogrammi a {fps} fps (GIF / MP4)", "≈ {frames} frames at {fps} fps (GIF / MP4)")).size(theme::size::SMALL).color(TEXT_WEAK));
-            ui.label(RichText::new(tr!("L'anteprima è a bassa risoluzione e a 25 fotogrammi al secondo.", "The preview is low resolution at 25 frames a second.")).size(theme::size::SMALL).color(TEXT_WEAK));
+            ui.label(RichText::new(tr!("≈ {frames} fotogrammi a {fps} fps (GIF / MP4); l'anteprima è a bassa risoluzione, a 25 fps.", "≈ {frames} frames at {fps} fps (GIF / MP4); the preview is low resolution, at 25 fps.")).size(theme::size::SMALL).color(TEXT_WEAK));
         }
     }
 }
@@ -538,7 +748,9 @@ fn no_ffmpeg() -> String {
 fn plan_error(e: animation::Error) -> String {
     match e {
         animation::Error::TooFew => tr!("Servono almeno due immagini.", "At least two images are needed."),
-        animation::Error::Sizes => tr!("Le immagini hanno dimensioni diverse: servono tutte della stessa.", "The images differ in size: they all need the same."),
-        animation::Error::NotGlobe => tr!("La rotazione del globo vale per Giove e Saturno, con l'ora di ogni ripresa: scegli un'altra interpolazione.", "Globe rotation applies to Jupiter and Saturn, with the time of each shot: choose another interpolation."),
+        animation::Error::NotGlobe => tr!(
+            "La rotazione del globo vale per Giove, Saturno e Marte quando la rotazione fra le riprese si conosce (dalle ore o dalle immagini): scegli un'altra interpolazione.",
+            "Globe rotation applies to Jupiter, Saturn and Mars when the rotation between the shots is known (from the times or the images): choose another interpolation."
+        ),
     }
 }
