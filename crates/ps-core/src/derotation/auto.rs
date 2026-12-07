@@ -76,11 +76,14 @@ pub struct Settings {
     pub tilt_deg: Option<f64>,
     /// Giove: la zona equatoriale gira con il Sistema I.
     pub zonal: bool,
+    /// Il lembo fissa centro e campo anche quando la rotazione viene dalle ore (canali di
+    /// Mono → RGB: i bordi devono coincidere); altrimenti decide il dettaglio.
+    pub pin_limb: bool,
 }
 
 impl Settings {
     pub fn new(body: Body) -> Settings {
-        Settings { body, reference: Reference::Mean, weigh_sharpness: true, clip: None, use_times: true, measure: true, mirrored: None, tilt_deg: None, zonal: true }
+        Settings { body, reference: Reference::Mean, weigh_sharpness: true, clip: None, use_times: true, measure: true, mirrored: None, tilt_deg: None, zonal: true, pin_limb: false }
     }
 }
 
@@ -330,6 +333,8 @@ struct Sample {
     v: f64,
     mu: f32,
     value: f32,
+    /// A rigid sample on Saturn's rings (else on the limb).
+    ring: bool,
 }
 
 /// Points of the reference frame on a grid of `step` pixels.
@@ -352,10 +357,10 @@ fn samples(prep: &Prepared, proj: &Projection, body: Body, fine: bool, step: f32
                 if let Some(p) = proj.to_globe(u, v) {
                     let (_, mu) = proj.to_plane(p);
                     let (_, lat) = lon_lat(p, proj.k);
-                    out.push(Sample { p: Some(p), lat, u, v, mu: mu as f32, value });
+                    out.push(Sample { p: Some(p), lat, u, v, mu: mu as f32, value, ring: false });
                 }
             } else if (ring || (0.97..1.12).contains(&rho)) && value != 0.0 {
-                out.push(Sample { p: None, lat: 0.0, u, v, mu: 1.0, value });
+                out.push(Sample { p: None, lat: 0.0, u, v, mu: 1.0, value, ring });
             }
             x += step;
         }
@@ -381,8 +386,14 @@ impl Pose {
     }
 }
 
+/// Weight of a rigid sample (limb, Saturn's rings) against a globe sample seen squarely.
+const RIGID: f64 = 0.7;
+/// The limb's weight when the turn is known (Saturn's rings keep theirs: sharp and reliable).
+const RIGID_LIMB_FIXED: f64 = 0.05;
+
 /// Normalised cross-correlation of the reference samples with `frame` seen through `pose`.
-fn score(samples: &[Sample], frame: &Prepared, proj: &Projection, params: &Params, zonal: bool, fine: bool, pose: &Pose) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn score(samples: &[Sample], frame: &Prepared, proj: &Projection, params: &Params, zonal: bool, fine: bool, limb: f64, pose: &Pose) -> f64 {
     let g = pose.apply(frame.globe);
     let plane = if fine { &frame.fine } else { &frame.coarse };
     let (w, h) = (frame.width, frame.height);
@@ -397,7 +408,7 @@ fn score(samples: &[Sample], frame: &Prepared, proj: &Projection, params: &Param
                 }
                 (u, v, (s.mu * mu as f32) as f64)
             }
-            None => (s.u, s.v, 0.7),
+            None => (s.u, s.v, if s.ring { RIGID } else { limb }),
         };
         let (x, y) = g.to_pixel(u, v);
         if x < 1.0 || y < 1.0 || x > w as f32 - 1.0 || y > h as f32 - 1.0 {
@@ -491,7 +502,7 @@ struct Measure {
 /// Search the frame's turn (within `range` radians around `centre`) on the coarse planes, then
 /// refine turn, field rotation and centre on the fine ones.
 #[allow(clippy::too_many_arguments)]
-fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &Params, body: Body, zonal: bool, centre: f64, range: f64, fixed_turn: bool) -> Measure {
+fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &Params, body: Body, zonal: bool, centre: f64, range: f64, fixed_turn: bool, pin_limb: bool) -> Measure {
     let r = reference.globe.radius as f64;
     let sig_c = coarse_sigma(r as f32) as f64;
     let coarse = samples(reference, proj, body, false, (sig_c / 2.5).max(1.0) as f32);
@@ -501,16 +512,20 @@ fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &P
     let step = (0.4 * sig_c / r).max(0.2f64.to_radians());
     let n = (range / step).ceil() as i64;
     let scan: Vec<(f64, f64)> = if fixed_turn || n == 0 {
-        vec![(centre, score(&coarse, frame, proj, params, zonal, false, &Pose { turn: centre, ..Default::default() }))]
+        vec![(centre, score(&coarse, frame, proj, params, zonal, false, RIGID, &Pose { turn: centre, ..Default::default() }))]
     } else {
         (-n..=n).into_par_iter().map(|k| {
             let t = centre + k as f64 * step;
-            (t, score(&coarse, frame, proj, params, zonal, false, &Pose { turn: t, ..Default::default() }))
+            (t, score(&coarse, frame, proj, params, zonal, false, RIGID, &Pose { turn: t, ..Default::default() }))
         }).collect()
     };
     let (best_t, best_v) = scan.iter().copied().fold((centre, f64::MIN), |a, b| if b.1 > a.1 { b } else { a });
     // Fine search: turn, field rotation, centre.
-    let eval = |p: &Pose| score(&fine, frame, proj, params, zonal, true, p);
+    // With the turn given (by the times) the limb only steadies the centre: the detail decides
+    // where the frame lies (in real stacks limb and detail may disagree by a pixel or two, and
+    // the sum is about the detail). Free, the limb is what tells a turn from a shift.
+    let limb = if fixed_turn && !pin_limb { RIGID_LIMB_FIXED } else { RIGID };
+    let eval = |p: &Pose| score(&fine, frame, proj, params, zonal, true, limb, p);
     let start = Pose { turn: best_t, ..Default::default() };
     let px = 1.0 / r;
     let bound_shift = 0.03 * r + 1.5;
@@ -523,7 +538,7 @@ fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &P
         0.0
     } else {
         let away = 1.5 * sig_c / r;
-        let at = |t: f64| score(&coarse, frame, proj, params, zonal, false, &Pose { turn: t, ..pose });
+        let at = |t: f64| score(&coarse, frame, proj, params, zonal, false, RIGID, &Pose { turn: t, ..pose });
         let peak = at(pose.turn);
         (peak - at(pose.turn - away).max(at(pose.turn + away))).max(0.0)
     };
@@ -538,7 +553,7 @@ fn measure(reference: &Prepared, frame: &Prepared, proj: &Projection, params: &P
 /// in both), and the better match wins. `None` when the turns are too small or the two are too
 /// close to tell.
 #[allow(clippy::too_many_arguments)]
-fn direction_test(prepared: &[Prepared], reference: usize, timed: &[usize], rel: &(dyn Fn(usize) -> f64 + Sync), proj: &Projection, params: &Params, body: Body, zonal: bool) -> Option<bool> {
+fn direction_test(prepared: &[Prepared], reference: usize, timed: &[usize], rel: &(dyn Fn(usize) -> f64 + Sync), proj: &Projection, params: &Params, body: Body, zonal: bool, pin_limb: bool) -> Option<bool> {
     let r = prepared[reference].globe.radius as f64;
     // A turn that moves the centre of the disk by less than a pixel can't be told apart.
     let min_deg = (1.0 / r).to_degrees().max(0.3);
@@ -549,7 +564,7 @@ fn direction_test(prepared: &[Prepared], reference: usize, timed: &[usize], rel:
     let diffs: Vec<f64> = probes
         .par_iter()
         .map(|&i| {
-            let at = |sign: f64| measure(&prepared[reference], &prepared[i], proj, params, body, zonal, (sign * rel(i)).to_radians(), 0.0, true).score;
+            let at = |sign: f64| measure(&prepared[reference], &prepared[i], proj, params, body, zonal, (sign * rel(i)).to_radians(), 0.0, true, pin_limb).score;
             let (a, b) = rayon::join(|| at(1.0), || at(-1.0));
             a - b
         })
@@ -817,7 +832,7 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
         let try_sign = |t: f64| {
             let proj = Projection::new(t, base.oblateness);
             let p = Params { tilt_deg: t, ..base };
-            measure(&prepared[reference], &prepared[probe], &proj, &p, body, settings.zonal, c, r, false).score
+            measure(&prepared[reference], &prepared[probe], &proj, &p, body, settings.zonal, c, r, false, settings.pin_limb).score
         };
         let (a, b) = rayon::join(|| try_sign(tilt), || try_sign(-tilt));
         if b > a + 0.002 {
@@ -838,10 +853,10 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
             if !settings.measure {
                 // Only the centre and field rotation, at the turn the times give.
                 let pred = hours_to(i).map(|hh| omega * hh * if settings.mirrored == Some(true) { -1.0 } else { 1.0 })?;
-                return Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, pred.to_radians(), 0.0, true));
+                return Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, pred.to_radians(), 0.0, true, settings.pin_limb));
             }
             let (c, r) = range_for(i);
-            Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, c, r, false))
+            Some(measure(&prepared[reference], &prepared[i], &proj, &params0, body, settings.zonal, c, r, false, settings.pin_limb))
         })
         .collect();
     let image_turn: Vec<Option<f64>> = measured.iter().map(|m| m.map(|m| m.pose.turn.to_degrees())).collect();
@@ -857,11 +872,15 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
     if have_times {
         let rel = |i: usize| hours_to(i).expect("timed") * omega;
         if settings.mirrored.is_none() {
-            // The direction from the measured turns when there are any, else from the moons.
-            let agree: f64 = timed_confident.iter().map(|&i| image_turn[i].unwrap_or(0.0) * rel(i)).sum();
-            if agree.abs() > 1e-6 {
-                mirrored = agree < 0.0;
-            } else if let Some(m) = settings.measure.then(|| direction_test(prepared, reference, &timed, &rel, &proj, &params0, body, settings.zonal)).flatten() {
+            // The direction from the measured turns when they clearly follow the times (the
+            // slope of measured against expected near ±1; a turn smaller than the measuring
+            // noise, a few minutes apart, would decide by chance), else from the two directions
+            // compared directly, else from the moons.
+            let (agree, expected): (f64, f64) = timed_confident.iter().fold((0.0, 0.0), |(a, e), &i| (a + image_turn[i].unwrap_or(0.0) * rel(i), e + rel(i) * rel(i)));
+            let slope = if expected > 1e-9 { agree / expected } else { 0.0 };
+            if slope.abs() > 0.5 {
+                mirrored = slope < 0.0;
+            } else if let Some(m) = settings.measure.then(|| direction_test(prepared, reference, &timed, &rel, &proj, &params0, body, settings.zonal, settings.pin_limb)).flatten() {
                 // No turn measured with confidence (little detail, or channels of different
                 // filters): the two directions compared directly at the turns the times give.
                 mirrored = m;
@@ -1006,7 +1025,7 @@ pub fn solve(captures: &[Capture], prepared: &[Prepared], settings: &Settings) -
             let mut pose = m.pose;
             let mut score = m.score;
             if i != reference && (pose.turn.to_degrees() - eff_turn[i]).abs() > 0.01 {
-                let again = measure(&prepared[reference], &prepared[i], &proj, &params, body, settings.zonal, eff_turn[i].to_radians(), 0.0, true);
+                let again = measure(&prepared[reference], &prepared[i], &proj, &params, body, settings.zonal, eff_turn[i].to_radians(), 0.0, true, settings.pin_limb);
                 pose = again.pose;
                 score = again.score;
             }
