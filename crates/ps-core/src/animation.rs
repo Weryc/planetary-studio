@@ -1,25 +1,28 @@
-//! Animazione da poche riprese: le immagini della stessa sera, ordinate per ora, allineate sul
-//! disco, con la luminosità uniformata, diventano una sequenza fluida di molti fotogrammi
-//! (50–60 al secondo) interpolando fra una ripresa e la successiva.
+//! Animazione da poche riprese: le immagini della stessa sera, ordinate per ora, diventano una
+//! sequenza fluida di molti fotogrammi (50–60 al secondo) interpolando fra una ripresa e la
+//! successiva; e il globo che ruota, disegnato dalla mappa di una derotazione.
 //!
-//! Tre modi di interpolare:
-//! - **Globo** (Giove, Saturno, con l'ora di ogni ripresa): lo sfasamento fra due riprese è una
-//!   rotazione nota dal periodo, quindi il fotogramma all'istante `t` si ottiene girando le due
-//!   riprese vicine fino a `t` (stessa proiezione della derotazione) e mescolandole. I dettagli
-//!   si muovono davvero, invece di dissolversi.
-//! - **Flusso** (Luna, Sole, o senza orari): flusso ottico denso (Horn–Schunck a più scale)
-//!   fra riprese vicine; i pixel si spostano lungo il flusso e le due immagini si mescolano.
+//! Tre modi di interpolare le riprese:
+//! - **Globo** (Giove, Saturno, Marte): la derotazione automatica ([`auto`]) misura il lembo di
+//!   ogni ripresa, la sua rotazione (dalle ore o dalle immagini) e la luce, separata dal
+//!   dettaglio; il fotogramma all'istante `t` è fatto delle due riprese vicine girate fino a `t`
+//!   sul globo ([`auto::render_view`]), con la luce di quell'istante. I dettagli si muovono
+//!   davvero, invece di dissolversi, e ogni fotogramma è una derotazione come quella della
+//!   finestra Derotazione.
+//! - **Flusso** (Luna, Sole, o senza rotazione nota): flusso ottico denso (Horn–Schunck a più
+//!   scale) fra riprese vicine; i pixel si spostano lungo il flusso e le due immagini si mescolano.
 //! - **Dissolvenza**: solo la miscela, il minimo.
 //!
-//! Tutto il lavoro geometrico (allineamento sul disco, ritaglio, ridimensionamento, guadagno di
-//! luminosità) passa da [`crate::derotation::stack`], così l'animazione e la derotazione
-//! condividono la stessa proiezione. L'uscita sono [`Image`] in virgola mobile: l'esportatore
-//! (`ps_io::video`) prende fotogrammi RGB a 8 bit qualsiasi, anche quelli di un altro
-//! generatore (il globo 3D che ruota).
+//! Il lavoro costoso (misura dei globi, rotazioni, allineamenti) sta in [`Motion`], che non
+//! dipende da durata, velocità, dimensione: la finestra lo tiene e cambia solo il [`Plan`].
+//! [`Spin`] è il globo che ruota da una [`PlanetMap`]. Entrambi sono [`Sequence`]: l'esportatore
+//! (`ps_io::video`) prende fotogrammi RGB a 8 bit qualsiasi.
 
 use crate::analysis::{Analysis, ImageKind};
 use crate::capture::{Body, Moment};
-use crate::derotation::{self, Frame, Globe, JupiterSystem, Params};
+use crate::derotation::auto::{self, Capture, Look, View};
+use crate::derotation::{Globe, catmull_rom, rotation_period};
+use crate::globe::{GlobeView, PlanetMap, Projection, Shading, Unseen};
 use crate::image::{Image, bilinear_clamped};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -27,7 +30,8 @@ use std::sync::Arc;
 /// Come interpolare fra le riprese.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Interpolation {
-    /// Il globo se è Giove o Saturno con gli orari, altrimenti il flusso ottico.
+    /// Il globo se il pianeta gira (Giove, Saturno, Marte) e la rotazione è nota, altrimenti il
+    /// flusso ottico.
     #[default]
     Auto,
     Globe,
@@ -40,11 +44,11 @@ pub enum Interpolation {
 pub struct Shot {
     pub image: Arc<Image>,
     pub time: Option<Moment>,
-    /// Il globo (centro, raggio, direzione dell'equatore), se l'analisi lo ha trovato.
+    /// Il globo (centro, raggio, direzione dell'equatore), se l'analisi lo ha trovato: serve ai
+    /// modi Flusso e Dissolvenza (il modo Globo misura il lembo da sé).
     pub globe: Option<Globe>,
     /// Mezza estensione del soggetto in pixel (con gli anelli di Saturno è più del raggio).
     pub extent: f32,
-    pub means: [f32; 3],
 }
 
 impl Shot {
@@ -56,24 +60,22 @@ impl Shot {
 
     /// Come [`Shot::from_image`] con l'analisi già fatta.
     pub fn from_analysis(image: Arc<Image>, time: Option<Moment>, analysis: &Analysis) -> Shot {
-        let globe = derotation::find_globe(&image, analysis);
+        let globe = crate::derotation::find_globe(&image, analysis);
         let extent = match (&globe, analysis.kind) {
             (Some(g), ImageKind::Saturn) => (analysis.subject_size / 2.0).max(g.radius),
             (Some(g), _) => g.radius,
             _ => 0.0,
         };
-        let means = globe.as_ref().map_or([0.0; 3], |g| derotation::disk_means(&image, g));
-        Shot { image, time, globe, extent, means }
+        Shot { image, time, globe, extent }
     }
 }
 
 /// Le scelte dell'utente.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Options {
     pub interpolation: Interpolation,
     pub body: Option<Body>,
-    pub system: JupiterSystem,
-    /// Verso di rotazione: `None` = si sceglie quello che fa coincidere meglio le riprese.
+    /// Verso di rotazione: `None` = trovato dalla derotazione (ore, immagini, lune).
     pub mirrored: Option<bool>,
     /// Durata di tutto il ciclo, secondi.
     pub seconds: f32,
@@ -84,13 +86,13 @@ pub struct Options {
     pub crop: bool,
     /// Lato maggiore dell'uscita in pixel (0 = la dimensione originale).
     pub size: usize,
-    /// Uniforma la luminosità del disco fra le riprese.
+    /// Uniforma la luminosità fra le riprese.
     pub match_brightness: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { interpolation: Interpolation::Auto, body: None, system: JupiterSystem::II, mirrored: None, seconds: 6.0, fps: 50.0, ping_pong: true, crop: true, size: 600, match_brightness: true }
+        Options { interpolation: Interpolation::Auto, body: None, mirrored: None, seconds: 6.0, fps: 50.0, ping_pong: true, crop: true, size: 600, match_brightness: true }
     }
 }
 
@@ -98,43 +100,88 @@ impl Default for Options {
 pub enum Error {
     /// Servono almeno due riprese utilizzabili.
     TooFew,
-    /// Le riprese non hanno la stessa dimensione.
-    Sizes,
-    /// Il modo "globo" non si può usare: non è Giove o Saturno, mancano gli orari, o il disco.
+    /// Il modo "globo" non si può usare: non è Giove, Saturno o Marte, manca il disco, o la
+    /// rotazione fra le riprese non è nota (né dalle ore né dalle immagini).
     NotGlobe,
 }
 
-/// Tutto quanto serve a disegnare un fotogramma qualsiasi, già preparato.
-pub struct Plan {
-    /// Le riprese in ordine di tempo.
+/// Una sequenza di fotogrammi da esportare.
+pub trait Sequence: Send + Sync {
+    /// Fotogrammi in un ciclo.
+    fn frames(&self) -> usize;
+    /// Dimensione dei fotogrammi.
+    fn size(&self) -> (usize, usize);
+    /// Il fotogramma `k` (0 ≤ k < [`Sequence::frames`]).
+    fn render(&self, k: usize) -> Image;
+    /// L'istante del fotogramma `k`, se noto.
+    fn moment(&self, k: usize) -> Option<Moment>;
+}
+
+/// Fotogrammi in un ciclo di `seconds` a `fps` (con l'andata e ritorno, un numero pari).
+fn cycle_frames(seconds: f32, fps: f32, ping_pong: bool) -> usize {
+    let pass = (seconds.max(0.2) * fps.clamp(1.0, 120.0)).round().max(2.0) as usize;
+    if ping_pong { (pass + 2).div_ceil(2) * 2 - 2 } else { pass }
+}
+
+/// Posizione 0‥1 del fotogramma `k` lungo l'andata. `cyclic`: l'ultimo fotogramma non ripete
+/// il primo (un giro completo).
+fn cycle_position(k: usize, total: usize, ping_pong: bool, cyclic: bool) -> f64 {
+    let k = k.min(total.saturating_sub(1));
+    if ping_pong {
+        let half = (total / 2).max(1); // forward frames 0..=half, back half+1..total
+        let i = if k <= half { k } else { 2 * half - k };
+        i as f64 / half as f64
+    } else if cyclic {
+        k as f64 / total.max(1) as f64
+    } else {
+        k as f64 / (total.max(2) - 1) as f64
+    }
+}
+
+/// Il lavoro costoso, fatto una volta per un insieme di riprese e un modo.
+pub struct Motion {
     shots: Vec<Shot>,
-    /// Il modo usato davvero.
-    mode: Interpolation,
-    /// Le posizioni delle riprese sulla linea del tempo (ore dalla prima in modo Globo,
-    /// altrimenti 0, 1, 2…).
+    /// Le riprese usate, nell'ordine della linea del tempo.
+    order: Vec<usize>,
+    /// La posizione di ogni ripresa di `order` sulla linea del tempo: ore dall'istante di
+    /// riferimento (Globo) o 0, 1, 2… (gli altri).
     timeline: Vec<f64>,
-    /// Le riprese, con globo corretto dal riallineamento (modi Globo e, a zero ore, gli altri).
-    frames: Vec<FrameData>,
-    reference: Globe,
-    params: Params,
-    window: (usize, usize),
-    scale: f32,
-    /// Le riprese già allineate e ritagliate all'uscita (modi Flusso e Dissolvenza).
-    aligned: Vec<Image>,
-    flows: Vec<Flow>,
-    total: usize,
-    ping_pong: bool,
-    mirrored: Option<bool>,
+    mode: Interpolation,
+    kind: Kind,
 }
 
-#[derive(Clone)]
-struct FrameData {
-    globe: Globe,
-    gain: [f32; 3],
+enum Kind {
+    Globe(Box<GlobeFit>),
+    Registered(Registered),
 }
 
-impl Plan {
-    pub fn new(shots: &[Shot], opts: &Options) -> Result<Plan, Error> {
+/// The derotation of the shots.
+struct GlobeFit {
+    prepared: Vec<auto::Prepared>,
+    solution: auto::Solution,
+    /// The light of all the shots together (brightness evened out).
+    light: Shading,
+    /// Extent of the subject over the radius (Saturn's rings).
+    ratio: f32,
+}
+
+/// The shots only registered on their disks.
+struct Registered {
+    /// Each shot's globe (common radius and direction), centres refined.
+    globes: Vec<Globe>,
+    gains: Vec<[f32; 3]>,
+    radius: f32,
+    ratio: f32,
+}
+
+fn median(mut v: Vec<f32>, fallback: f32) -> f32 {
+    v.sort_by(f32::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(fallback)
+}
+
+impl Motion {
+    /// Misura le riprese per il modo scelto. Dipende solo da riprese, modo, pianeta e verso.
+    pub fn new(shots: &[Shot], opts: &Options) -> Result<Motion, Error> {
         // In order of time (those without one keep their place after the others).
         let mut shots: Vec<Shot> = shots.to_vec();
         shots.sort_by(|a, b| match (a.time, b.time) {
@@ -146,126 +193,237 @@ impl Plan {
         if shots.len() < 2 {
             return Err(Error::TooFew);
         }
-        let size0 = (shots[0].image.width(), shots[0].image.height());
-        if shots.iter().any(|s| (s.image.width(), s.image.height()) != size0) {
-            return Err(Error::Sizes);
-        }
-
-        let all_times = shots.iter().all(|s| s.time.is_some_and(|t| t.valid()));
-        let all_globes = shots.iter().all(|s| s.globe.is_some());
-        let params_base = opts.body.and_then(|b| Params::for_body(b, opts.system, shots[0].time.as_ref()));
-        let globe_ok = params_base.is_some() && all_times && all_globes;
-        let mode = match opts.interpolation {
-            Interpolation::Auto => {
-                if globe_ok {
-                    Interpolation::Globe
-                } else {
-                    Interpolation::Flow
-                }
+        let turns = opts.body.filter(|b| rotation_period(*b, crate::derotation::JupiterSystem::II).is_some());
+        if matches!(opts.interpolation, Interpolation::Auto | Interpolation::Globe) {
+            match turns.and_then(|body| Motion::globe(&shots, body, opts)) {
+                Some(m) => return Ok(m),
+                None if opts.interpolation == Interpolation::Globe => return Err(Error::NotGlobe),
+                None => {}
             }
-            Interpolation::Globe if !globe_ok => return Err(Error::NotGlobe),
-            m => m,
-        };
+        }
+        let mode = if opts.interpolation == Interpolation::Fade { Interpolation::Fade } else { Interpolation::Flow };
+        let registered = Motion::register(&shots);
+        Ok(Motion { order: (0..shots.len()).collect(), timeline: (0..shots.len()).map(|i| i as f64).collect(), shots, mode, kind: Kind::Registered(registered) })
+    }
 
-        // Brightness factors and the common geometry: radius and direction of the equator are
-        // the median of those measured; a shot without a globe is centred on the frame.
-        let median = |mut v: Vec<f32>, fallback: f32| {
-            v.sort_by(f32::total_cmp);
-            v.get(v.len() / 2).copied().unwrap_or(fallback)
-        };
-        let fallback_radius = size0.0.min(size0.1) as f32 / 3.0;
-        let radius = median(shots.iter().filter_map(|s| s.globe.map(|g| g.radius)).collect(), fallback_radius);
+    /// The globe mode, when the derotation finds every disk and every shot's turn.
+    fn globe(shots: &[Shot], body: Body, opts: &Options) -> Option<Motion> {
+        let captures: Vec<Capture> = shots.iter().map(|s| Capture { image: &s.image, time: s.time, globe: None }).collect();
+        let mut settings = auto::Settings::new(body);
+        settings.mirrored = opts.mirrored;
+        settings.weigh_sharpness = false;
+        let prepared = auto::prepare_all(&captures, &settings, &|_| {}).ok()?;
+        let solution = auto::solve(&captures, &prepared, &settings).ok()?;
+        let used: Vec<usize> = (0..shots.len()).filter(|&i| solution.frames[i].weight > 0.0).collect();
+        // A turn neither from the times nor from the images: the globe can't be turned.
+        if used.len() < 2 || used.iter().any(|&i| solution.frames[i].source == auto::TurnSource::None) {
+            return None;
+        }
+        let period = solution.params.period_hours;
+        let hours = |i: usize| solution.frames[i].turn_deg / 360.0 * period;
+        let mut order = used.clone();
+        order.sort_by(|&a, &b| hours(a).total_cmp(&hours(b)));
+        let timeline: Vec<f64> = order.iter().map(|&i| hours(i)).collect();
+        if timeline[timeline.len() - 1] - timeline[0] < 1e-6 {
+            return None;
+        }
+        let light = Shading::mean(&used.iter().map(|&i| (&prepared[i].shading, 1.0f32)).collect::<Vec<_>>())?;
+        let fallback = if body == Body::Saturn { 2.3 } else { 1.0 };
+        let ratio = median(shots.iter().filter_map(|s| s.globe.map(|g| s.extent / g.radius.max(1.0))).collect(), fallback).max(1.0);
+        Some(Motion { shots: shots.to_vec(), order, timeline, mode: Interpolation::Globe, kind: Kind::Globe(Box::new(GlobeFit { prepared, solution, light, ratio })) })
+    }
+
+    /// Flow and fade: the shots registered on their disks (common radius and direction, the
+    /// median of those found; a shot without one centred on the frame), the centres refined on
+    /// the detail, the brightness of each disk brought to the middle shot's.
+    fn register(shots: &[Shot]) -> Registered {
+        let size0 = (shots[0].image.width(), shots[0].image.height());
+        let radius = median(shots.iter().filter_map(|s| s.globe.map(|g| g.radius)).collect(), size0.0.min(size0.1) as f32 / 3.0);
         let angle = median(shots.iter().filter_map(|s| s.globe.map(|g| g.angle)).collect(), 0.0);
         let ratio = median(shots.iter().filter_map(|s| s.globe.map(|g| s.extent / g.radius.max(1.0))).collect(), 1.0).max(1.0);
-        let mut globes: Vec<Globe> = shots.iter().map(|s| s.globe.map_or(Globe { cx: size0.0 as f32 / 2.0, cy: size0.1 as f32 / 2.0, radius, angle }, |g| Globe { angle, ..g })).collect();
-
+        let mut globes: Vec<Globe> = shots
+            .iter()
+            .map(|s| s.globe.map_or(Globe { cx: s.image.width() as f32 / 2.0, cy: s.image.height() as f32 / 2.0, radius, angle }, |g| Globe { radius, angle, ..g }))
+            .collect();
         let mid = shots.len() / 2;
-        let means: Vec<[f32; 3]> = shots.iter().map(|s| s.means).collect();
-        let gains = if opts.match_brightness && shots.iter().all(|s| s.globe.is_some()) { derotation::gains(&means, mid) } else { vec![[1.0; 3]; shots.len()] };
-
-        // The window on the reference grid and the scale to the output.
-        let (window, reference) = if opts.crop {
-            let half = (ratio * radius * 1.12).max(8.0);
-            let side = (2.0 * half).ceil() as usize;
-            ((side, side), Globe { cx: side as f32 / 2.0, cy: side as f32 / 2.0, radius, angle })
+        let means: Vec<[f32; 3]> = shots.iter().zip(&globes).map(|(s, g)| disk_means(&s.image, g)).collect();
+        let gains: Vec<[f32; 3]> = if shots.iter().all(|s| s.globe.is_some()) {
+            means.iter().map(|m| std::array::from_fn(|c| if m[c] > 1e-6 && means[mid][c] > 1e-6 { means[mid][c] / m[c] } else { 1.0 })).collect()
         } else {
-            (size0, Globe { radius, angle, ..globes[0] })
+            vec![[1.0; 3]; shots.len()]
         };
-        // Never above 1: `stack` samples at most at the reference grid's resolution.
-        let scale = if opts.size == 0 { 1.0 } else { (opts.size as f32 / window.0.max(window.1) as f32).clamp(0.01, 1.0) };
-
-        // Time line: real hours for the globe, else the order.
-        let hours_from_first: Vec<f64> = match shots[0].time {
-            Some(t0) if all_times => shots.iter().map(|s| derotation::hours_between(&s.time.expect("checked"), &t0)).collect(),
-            _ => (0..shots.len()).map(|i| i as f64).collect(),
+        // Centres refined by phase correlation on a working window of at most 512 pixels.
+        let side = ((2.0 * ratio * radius * 1.12).ceil() as usize).max(16);
+        let scale = (512.0 / side as f32).min(1.0);
+        let w = ((side as f32 * scale).round() as usize).max(16);
+        let view = View { width: w, height: w, globe: Globe { cx: w as f32 / 2.0, cy: w as f32 / 2.0, radius: radius * scale, angle } };
+        let lum = |i: usize, g: &Globe| -> Vec<f32> {
+            let img = register(&shots[i].image, g, gains[i], &view);
+            let c = img.channels();
+            (0..w * w).map(|k| c.iter().map(|p| p[k]).sum::<f32>() / c.len() as f32).collect()
         };
-        let timeline = if mode == Interpolation::Globe { hours_from_first.clone() } else { (0..shots.len()).map(|i| i as f64).collect() };
-
-        // Turning direction and the centres refined on the markings (globe) or the disc.
-        let ref_hours: Vec<f64> = if mode == Interpolation::Globe { hours_from_first.iter().map(|h| h - hours_from_first[mid]).collect() } else { vec![0.0; shots.len()] };
-        let mut params = params_base.unwrap_or(Params { period_hours: 24.0, equator_period_hours: None, tilt_deg: 0.0, oblateness: 1.0, mirrored: false });
-        if mode != Interpolation::Globe {
-            // Without a planet's rotation the frames are only registered, never turned.
-            params.oblateness = 1.0;
+        let target = lum(mid, &globes[mid]);
+        let shifts: Vec<[f32; 2]> = (0..shots.len()).into_par_iter().map(|i| if i == mid { [0.0; 2] } else { crate::align::measure_shift(&target, &lum(i, &globes[i]), w, w) }).collect();
+        for (g, [dx, dy]) in globes.iter_mut().zip(shifts) {
+            // Window pixels to the shot's own (the window and the shots share the direction).
+            g.cx -= dx / scale;
+            g.cy -= dy / scale;
         }
-        let frames_for = |gl: &[Globe]| -> Vec<Frame> { shots.iter().enumerate().map(|(i, s)| Frame { image: &s.image, globe: gl[i], hours: ref_hours[i], weight: 1.0, gain: gains[i] }).collect() };
-        let refine = |mirrored: bool, gl: &[Globe]| -> (Vec<Globe>, f32) {
-            let p = Params { mirrored, ..params };
-            let mut frames = frames_for(gl);
-            derotation::refine_centres(&mut frames, mid, &reference, &p, window);
-            // How well the derotated frames agree with the middle one (smaller is better).
-            let single = |f: &Frame| derotation::stack(std::slice::from_ref(f), &reference, &p, window, 0.5, None);
-            let spread = match single(&frames[mid]) {
-                Some(target) => {
-                    let t = &target.channels()[0];
-                    frames
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != mid)
-                        .filter_map(|(_, f)| single(f))
-                        .map(|im| im.channels()[0].iter().zip(t).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / t.len() as f32)
-                        .sum::<f32>()
-                }
-                None => f32::MAX,
-            };
-            (frames.iter().map(|f| f.globe).collect(), spread)
-        };
-        let mut used_mirrored = None;
-        if mode == Interpolation::Globe {
-            let (g, m) = match opts.mirrored {
-                Some(m) => (refine(m, &globes).0, m),
-                None => {
-                    let (a, b) = rayon::join(|| refine(false, &globes), || refine(true, &globes));
-                    if b.1 < a.1 { (b.0, true) } else { (a.0, false) }
-                }
-            };
-            globes = g;
-            used_mirrored = Some(m);
-            params.mirrored = m;
-        } else {
-            globes = refine(false, &globes).0;
+        Registered { globes, gains, radius, ratio }
+    }
+
+    /// Il modo usato davvero.
+    pub fn mode(&self) -> Interpolation {
+        self.mode
+    }
+
+    /// Il verso di rotazione trovato (modo Globo).
+    pub fn mirrored(&self) -> Option<bool> {
+        match &self.kind {
+            Kind::Globe(g) => Some(g.solution.params.mirrored),
+            Kind::Registered(_) => None,
         }
+    }
 
-        let frames: Vec<FrameData> = globes.iter().zip(&gains).map(|(&globe, &gain)| FrameData { globe, gain }).collect();
-        let mut plan = Plan { shots, mode, timeline, frames, reference, params, window, scale, aligned: Vec::new(), flows: Vec::new(), total: 0, ping_pong: opts.ping_pong, mirrored: used_mirrored };
+    /// Le osservazioni della derotazione (ore corrette, verso…), nella lingua corrente.
+    pub fn notes(&self) -> Vec<String> {
+        match &self.kind {
+            Kind::Globe(g) => g.solution.notes.clone(),
+            Kind::Registered(_) => Vec::new(),
+        }
+    }
 
-        // The cycle's length in frames.
-        let pass = (opts.seconds.max(0.2) * opts.fps.clamp(1.0, 120.0)).round().max(2.0) as usize;
-        plan.total = if opts.ping_pong { (pass + 2).div_ceil(2) * 2 - 2 } else { pass };
+    /// Le riprese usate, in ordine di tempo.
+    pub fn shots(&self) -> Vec<&Shot> {
+        self.order.iter().map(|&i| &self.shots[i]).collect()
+    }
 
-        if mode != Interpolation::Globe {
-            let still = Params { period_hours: 1e9, ..plan.params };
-            plan.aligned = (0..plan.shots.len())
-                .map(|i| {
-                    let f = Frame { image: &plan.shots[i].image, globe: plan.frames[i].globe, hours: 0.0, weight: 1.0, gain: plan.frames[i].gain };
-                    derotation::stack(&[f], &plan.reference, &still, plan.window, plan.scale, None).ok_or(Error::TooFew)
-                })
-                .collect::<Result<_, _>>()?;
-            if mode == Interpolation::Flow {
-                plan.flows = plan.aligned.windows(2).collect::<Vec<_>>().par_iter().map(|w| Flow::between(&w[0], &w[1])).collect();
+    /// Minuti fra la prima e l'ultima ripresa, se noti.
+    pub fn span_minutes(&self) -> Option<f64> {
+        match &self.kind {
+            Kind::Globe(_) => Some((self.timeline[self.timeline.len() - 1] - self.timeline[0]) * 60.0),
+            Kind::Registered(_) => {
+                let (a, b) = (self.shots[self.order[0]].time?, self.shots[*self.order.last()?].time?);
+                Some((b.julian() - a.julian()) * 1440.0)
             }
         }
-        Ok(plan)
+    }
+
+    /// (indice in `order` precedente, successivo, peso del successivo, tempo) alla posizione `p`.
+    fn locate(&self, p: f64) -> (usize, usize, f32, f64) {
+        let n = self.timeline.len();
+        let t = self.timeline[0] + p * (self.timeline[n - 1] - self.timeline[0]);
+        let b = (1..n).find(|&i| self.timeline[i] >= t).unwrap_or(n - 1);
+        let a = b - 1;
+        let span = self.timeline[b] - self.timeline[a];
+        let s = if span > 1e-12 { ((t - self.timeline[a]) / span).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        (a, b, s, t)
+    }
+}
+
+/// `img` resampled into `view` (Catmull–Rom), its disk being `globe` there, times `gain`.
+fn register(img: &Image, globe: &Globe, gain: [f32; 3], view: &View) -> Image {
+    let (w, h) = (view.width, view.height);
+    let channels = img
+        .channels()
+        .iter()
+        .enumerate()
+        .map(|(c, plane)| {
+            (0..w * h)
+                .into_par_iter()
+                .map(|i| {
+                    let (u, v) = view.globe.to_plane((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                    let (x, y) = globe.to_pixel(u, v);
+                    catmull_rom(plane, img.width(), img.height(), x, y) * gain[c.min(2)]
+                })
+                .collect()
+        })
+        .collect();
+    Image::new(w, h, channels, img.source_bit_depth)
+}
+
+/// Mean of each channel inside 90 % of the globe (for matching brightness).
+fn disk_means(img: &Image, globe: &Globe) -> [f32; 3] {
+    let (w, h) = (img.width(), img.height());
+    let mut sums = [0.0f64; 3];
+    let mut n = 0usize;
+    let r2 = (0.9 * globe.radius).powi(2);
+    let (y0, y1) = ((globe.cy - globe.radius).floor().max(0.0) as usize, ((globe.cy + globe.radius).ceil().max(0.0) as usize).min(h));
+    let (x0, x1) = ((globe.cx - globe.radius).floor().max(0.0) as usize, ((globe.cx + globe.radius).ceil().max(0.0) as usize).min(w));
+    let nc = img.channels().len().min(3);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if (x as f32 + 0.5 - globe.cx).powi(2) + (y as f32 + 0.5 - globe.cy).powi(2) <= r2 {
+                for (c, s) in sums.iter_mut().enumerate().take(nc) {
+                    *s += img.channels()[c][y * w + x] as f64;
+                }
+                n += 1;
+            }
+        }
+    }
+    std::array::from_fn(|c| if n == 0 { 0.0 } else { (sums[c.min(nc - 1)] / n as f64) as f32 })
+}
+
+/// The output window: a square around the planet (`crop`) or the whole frame of `base`, at
+/// most `size` pixels on its longest side and never above the shots' own resolution.
+fn window(base: (usize, usize), globe: Globe, radius: f32, ratio: f32, crop: bool, size: usize) -> View {
+    let (frame, centre) = if crop {
+        let side = ((2.0 * ratio * radius * 1.12).ceil() as usize).max(16);
+        ((side, side), (side as f32 / 2.0, side as f32 / 2.0))
+    } else {
+        (base, (globe.cx, globe.cy))
+    };
+    let scale = if size == 0 { 1.0 } else { (size as f32 / frame.0.max(frame.1) as f32).clamp(0.01, 1.0) };
+    View {
+        width: ((frame.0 as f32 * scale).round() as usize).max(1),
+        height: ((frame.1 as f32 * scale).round() as usize).max(1),
+        globe: Globe { cx: centre.0 * scale, cy: centre.1 * scale, radius: radius * scale, angle: globe.angle },
+    }
+}
+
+/// Tutto quanto serve a disegnare un fotogramma qualsiasi, già preparato.
+pub struct Plan {
+    motion: Arc<Motion>,
+    view: View,
+    /// Le riprese già allineate all'uscita, nell'ordine della linea del tempo (Flusso e
+    /// Dissolvenza).
+    aligned: Vec<Image>,
+    flows: Vec<Flow>,
+    total: usize,
+    ping_pong: bool,
+    even_out: bool,
+}
+
+impl Plan {
+    pub fn new(shots: &[Shot], opts: &Options) -> Result<Plan, Error> {
+        Ok(Plan::with(Arc::new(Motion::new(shots, opts)?), opts))
+    }
+
+    /// Il piano per un [`Motion`] già misurato (durata, velocità, dimensione da `opts`).
+    pub fn with(motion: Arc<Motion>, opts: &Options) -> Plan {
+        let view = match &motion.kind {
+            Kind::Globe(g) => {
+                let grid = g.solution.grid;
+                let img = &motion.shots[grid].image;
+                let globe = g.solution.frames[grid].globe;
+                window((img.width(), img.height()), globe, globe.radius, g.ratio, opts.crop, opts.size)
+            }
+            Kind::Registered(r) => {
+                let first = motion.order[0];
+                let img = &motion.shots[first].image;
+                window((img.width(), img.height()), r.globes[first], r.radius, r.ratio, opts.crop, opts.size)
+            }
+        };
+        let mut aligned = Vec::new();
+        let mut flows = Vec::new();
+        if let Kind::Registered(r) = &motion.kind {
+            let gain = |i: usize| if opts.match_brightness { r.gains[i] } else { [1.0; 3] };
+            aligned = motion.order.par_iter().map(|&i| register(&motion.shots[i].image, &r.globes[i], gain(i), &view)).collect();
+            if motion.mode == Interpolation::Flow {
+                flows = aligned.windows(2).collect::<Vec<_>>().par_iter().map(|w| Flow::between(&w[0], &w[1])).collect();
+            }
+        }
+        Plan { view, aligned, flows, total: cycle_frames(opts.seconds, opts.fps, opts.ping_pong), ping_pong: opts.ping_pong, even_out: opts.match_brightness, motion }
     }
 
     /// Fotogrammi in tutto (un ciclo).
@@ -275,92 +433,215 @@ impl Plan {
 
     /// Dimensione dei fotogrammi.
     pub fn size(&self) -> (usize, usize) {
-        ((self.window.0 as f32 * self.scale).round().max(1.0) as usize, (self.window.1 as f32 * self.scale).round().max(1.0) as usize)
+        (self.view.width, self.view.height)
     }
 
     pub fn mode(&self) -> Interpolation {
-        self.mode
+        self.motion.mode
     }
 
     /// Il verso di rotazione usato (solo in modo Globo).
     pub fn mirrored(&self) -> Option<bool> {
-        self.mirrored
+        self.motion.mirrored()
     }
 
     /// Le riprese in ordine di tempo.
-    pub fn shots(&self) -> &[Shot] {
-        &self.shots
+    pub fn shots(&self) -> Vec<&Shot> {
+        self.motion.shots()
     }
 
-    /// Minuti fra la prima e l'ultima ripresa, se gli orari ci sono.
+    /// Minuti fra la prima e l'ultima ripresa, se noti.
     pub fn span_minutes(&self) -> Option<f64> {
-        let (a, b) = (self.shots.first()?.time?, self.shots.last()?.time?);
-        Some(derotation::hours_between(&b, &a) * 60.0)
+        self.motion.span_minutes()
     }
 
-    /// Posizione 0‥1 del fotogramma `k` lungo l'andata.
     fn position(&self, k: usize) -> f64 {
-        let k = k.min(self.total.saturating_sub(1));
-        if self.ping_pong {
-            let half = self.total / 2; // forward frames 0..=half, back half+1..total
-            let i = if k <= half { k } else { 2 * half - k };
-            i as f64 / half as f64
-        } else {
-            k as f64 / (self.total.max(2) - 1) as f64
-        }
-    }
-
-    /// (ripresa precedente, ripresa successiva, peso della successiva) alla posizione `p`.
-    fn locate(&self, p: f64) -> (usize, usize, f32, f64) {
-        let t = self.timeline[0] + p * (self.timeline[self.timeline.len() - 1] - self.timeline[0]);
-        let n = self.timeline.len();
-        let b = (1..n).find(|&i| self.timeline[i] >= t).unwrap_or(n - 1);
-        let a = b - 1;
-        let span = self.timeline[b] - self.timeline[a];
-        let s = if span > 1e-12 { ((t - self.timeline[a]) / span).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        (a, b, s, t)
+        cycle_position(k, self.total, self.ping_pong, false)
     }
 
     /// L'istante del fotogramma `k`, se le riprese hanno l'ora.
     pub fn moment(&self, k: usize) -> Option<Moment> {
-        let (t0, tn) = (self.shots.first()?.time?, self.shots.last()?.time?);
-        let p = self.position(k);
-        // The line of the globe is in real hours; the others run through the shots in order.
-        let (a, b, s, t) = self.locate(p);
-        let jd = if self.mode == Interpolation::Globe {
-            t0.julian() + t / 24.0
-        } else {
-            let (ta, tb) = (self.shots[a].time?.julian(), self.shots[b].time?.julian());
-            ta + (tb - ta) * s as f64
-        };
-        let _ = tn;
-        Some(Moment::from_julian(jd))
+        let (a, b, s, t) = self.motion.locate(self.position(k));
+        match &self.motion.kind {
+            Kind::Globe(g) => g.solution.moment.map(|m| Moment::from_julian(m.julian() + t / 24.0)),
+            Kind::Registered(_) => {
+                let (ta, tb) = (self.motion.shots[self.motion.order[a]].time?.julian(), self.motion.shots[self.motion.order[b]].time?.julian());
+                Some(Moment::from_julian(ta + (tb - ta) * s as f64))
+            }
+        }
     }
 
     /// Il fotogramma `k` (0 ≤ k < [`Plan::frames`]).
     pub fn render(&self, k: usize) -> Image {
-        let (a, b, s, t) = self.locate(self.position(k));
-        match self.mode {
-            Interpolation::Globe => {
-                let make = |i: usize, weight: f32| Frame { image: &self.shots[i].image, globe: self.frames[i].globe, hours: self.timeline[i] - t, weight, gain: self.frames[i].gain };
-                let pair = [make(a, 1.0 - s), make(b, s)];
-                derotation::stack(&pair, &self.reference, &self.params, self.window, self.scale, None).unwrap_or_else(|| self.aligned_or_blank())
+        let (a, b, s, t) = self.motion.locate(self.position(k));
+        match &self.motion.kind {
+            Kind::Globe(g) => {
+                let m = &self.motion;
+                let captures: Vec<Capture> = m.shots.iter().zip(&g.solution.frames).map(|(s, f)| Capture { image: &s.image, time: s.time, globe: Some(f.globe) }).collect();
+                // The two shots around `t`, turned to it.
+                let mut solution = g.solution.clone();
+                let turn = t / solution.params.period_hours * 360.0;
+                for f in &mut solution.frames {
+                    f.turn_deg -= turn;
+                    f.weight = 0.0;
+                }
+                solution.frames[m.order[a]].weight = 1.0 - s;
+                solution.frames[m.order[b]].weight += s;
+                let look = Look { clip: None, anchored: false, light: self.even_out.then_some(&g.light), even_out: self.even_out };
+                auto::render_view(&captures, &g.prepared, &solution, &self.view, &look).unwrap_or_else(|| blank(self.size()))
             }
-            Interpolation::Flow => blend_flow(&self.aligned[a], &self.aligned[b], &self.flows[a], s),
-            _ => blend(&self.aligned[a], &self.aligned[b], s),
+            Kind::Registered(_) if self.motion.mode == Interpolation::Flow => blend_flow(&self.aligned[a], &self.aligned[b], &self.flows[a], s),
+            Kind::Registered(_) => blend(&self.aligned[a], &self.aligned[b], s),
         }
     }
+}
 
-    fn aligned_or_blank(&self) -> Image {
-        let (w, h) = self.size();
-        Image::new(w, h, vec![vec![0.0; w * h]; 3], 16)
+impl Sequence for Plan {
+    fn frames(&self) -> usize {
+        Plan::frames(self)
     }
+    fn size(&self) -> (usize, usize) {
+        Plan::size(self)
+    }
+    fn render(&self, k: usize) -> Image {
+        Plan::render(self, k)
+    }
+    fn moment(&self, k: usize) -> Option<Moment> {
+        Plan::moment(self, k)
+    }
+}
+
+fn blank((w, h): (usize, usize)) -> Image {
+    Image::new(w, h, vec![vec![0.0; w * h]; 3], 16)
 }
 
 /// `(1 − s)·a + s·b`.
 fn blend(a: &Image, b: &Image, s: f32) -> Image {
     let channels = a.channels().iter().zip(b.channels()).map(|(x, y)| x.iter().zip(y).map(|(p, q)| p + (q - p) * s).collect()).collect();
     Image::new(a.width(), a.height(), channels, a.source_bit_depth)
+}
+
+// ───────────────────────────── il globo che ruota ─────────────────────────────
+
+/// Quanto fa girare il globo [`Spin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Sweep {
+    /// Un giro completo (360°, ciclico).
+    Full,
+    /// Mezzo giro, 90° prima e dopo l'istante di riferimento.
+    Half,
+    /// Avanti e indietro solo sulle longitudini viste bene.
+    #[default]
+    Covered,
+}
+
+/// Il globo che ruota, disegnato dalla mappa della derotazione: la superficie gira, la luce
+/// (bordo, fase) resta; il cielo, le lune e gli anelli di Saturno davanti al globo vengono
+/// dalla somma derotata e restano fermi. Le longitudini che nessuna ripresa ha visto sfumano
+/// verso la media della loro latitudine, più scura.
+pub struct Spin {
+    map: Arc<PlanetMap>,
+    view: View,
+    /// The sum resampled into the view: sky, moons, rings.
+    backdrop: Image,
+    /// How much of each pixel is the turning globe.
+    mask: Vec<f32>,
+    /// Turn at the start and at the end of the sweep, degrees.
+    turns: (f64, f64),
+    cyclic: bool,
+    total: usize,
+    ping_pong: bool,
+}
+
+impl Spin {
+    /// La larghezza della mappa che basta per un globo di `radius` pixel.
+    pub fn map_width(radius: f32) -> usize {
+        ((std::f32::consts::TAU * radius * 1.25) as usize).clamp(720, 4096)
+    }
+
+    /// Il globo di `map` sulla somma `sum` (in cui il globo è `globe`), con durata, velocità,
+    /// dimensione e ritaglio di `opts`.
+    pub fn new(map: Arc<PlanetMap>, sum: &Image, globe: Globe, body: Body, opts: &Options, sweep: Sweep) -> Spin {
+        let ratio = if body == Body::Saturn { crate::globe::SATURN_RINGS.1 as f32 + 0.05 } else { 1.0 };
+        let view = window((sum.width(), sum.height()), globe, globe.radius, ratio, opts.crop, opts.size);
+        let backdrop = register(sum, &globe, [1.0; 3], &view);
+        let proj = Projection::new(map.tilt_deg, map.oblateness);
+        let mask = auto::globe_mask(view.width, view.height, &view.globe, &proj, body == Body::Saturn);
+        let (turns, cyclic) = match sweep {
+            Sweep::Full => ((0.0, 360.0), true),
+            Sweep::Half => ((-90.0, 90.0), false),
+            Sweep::Covered => {
+                // The central meridian shows the map's α = −turn.
+                let (lo, hi) = Spin::covered(&map);
+                ((-hi, -lo), false)
+            }
+        };
+        Spin { map, view, backdrop, mask, turns, cyclic, total: cycle_frames(opts.seconds, opts.fps, opts.ping_pong), ping_pong: opts.ping_pong }
+    }
+
+    /// Le longitudini della mappa (α, gradi, dal meridiano centrale di riferimento) dove il
+    /// meridiano centrale vede una superficie osservata bene: dove la copertura della fascia
+    /// equatoriale (±30°) supera un quarto del massimo, attorno ad α = 0.
+    pub fn covered(map: &PlanetMap) -> (f64, f64) {
+        let (w, h) = (map.width, map.height);
+        let rows: Vec<usize> = (0..h).filter(|&j| ((j as f64 + 0.5) / h as f64 - 0.5).abs() < 1.0 / 6.0).collect();
+        let column: Vec<f32> = (0..w).map(|i| rows.iter().map(|&j| map.coverage[j * w + i]).fold(0.0, f32::max)).collect();
+        let top = column.iter().copied().fold(0.0f32, f32::max);
+        if top <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let alpha = |i: usize| -180.0 + 360.0 * (i as f64 + 0.5) / w as f64;
+        let centre = w / 2;
+        let good = |i: usize| column[i] >= 0.25 * top;
+        let (mut lo, mut hi) = (centre, centre);
+        while lo > 0 && good(lo - 1) {
+            lo -= 1;
+        }
+        while hi + 1 < w && good(hi + 1) {
+            hi += 1;
+        }
+        (alpha(lo), alpha(hi))
+    }
+
+    /// L'arco percorso: rotazione all'inizio e alla fine dell'andata, gradi.
+    pub fn turns(&self) -> (f64, f64) {
+        self.turns
+    }
+
+    /// Il periodo di rotazione della mappa, ore.
+    pub fn period_hours(&self) -> f64 {
+        self.map.period_hours
+    }
+
+    /// Di quanto è girato il pianeta al fotogramma `k`, gradi.
+    pub fn turn(&self, k: usize) -> f64 {
+        let p = cycle_position(k, self.total, self.ping_pong, self.cyclic && !self.ping_pong);
+        self.turns.0 + p * (self.turns.1 - self.turns.0)
+    }
+}
+
+impl Sequence for Spin {
+    fn frames(&self) -> usize {
+        self.total
+    }
+    fn size(&self) -> (usize, usize) {
+        (self.view.width, self.view.height)
+    }
+    fn render(&self, k: usize) -> Image {
+        let gv = GlobeView { width: self.view.width, height: self.view.height, globe: self.view.globe, tilt_deg: self.map.tilt_deg, turn_deg: self.turn(k), lit: true, unseen: Unseen::Faded, background: 0.0 };
+        let globe = self.map.render_globe(&gv);
+        let channels = globe
+            .channels()
+            .iter()
+            .zip(self.backdrop.channels())
+            .map(|(g, b)| g.iter().zip(b).zip(&self.mask).map(|((g, b), m)| m * g + (1.0 - m) * b).collect())
+            .collect();
+        Image::new(self.view.width, self.view.height, channels, self.backdrop.source_bit_depth)
+    }
+    fn moment(&self, k: usize) -> Option<Moment> {
+        let m = self.map.moment?;
+        Some(Moment::from_julian(m.julian() + self.turn(k) / 360.0 * self.map.period_hours / 24.0))
+    }
 }
 
 // ───────────────────────────── flusso ottico ─────────────────────────────
@@ -571,63 +852,166 @@ pub fn format_moment(m: &Moment) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UT", m.year, m.month, m.day, m.hour, m.minute, m.second.floor() as u32)
 }
 
-/// 5×7 glyphs of the few characters a time label needs.
-fn glyph(c: char) -> [u8; 7] {
-    match c {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '-' => [0, 0, 0, 0x1F, 0, 0, 0],
-        ':' => [0, 0x04, 0, 0, 0, 0x04, 0],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        _ => [0; 7],
-    }
-}
-
 /// Text at the bottom left, white with a dark outline so it reads on any sky.
 fn draw_label(rgb: &mut [u8], w: usize, h: usize, text: &str) {
     let k = (h / 220).max(1);
-    let (cw, ch) = (6 * k, 7 * k);
-    let (x0, y0) = (k * 4, h.saturating_sub(ch + 4 * k));
-    let put = |rgb: &mut [u8], x: isize, y: isize, v: u8| {
-        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-            let i = (y as usize * w + x as usize) * 3;
-            rgb[i..i + 3].fill(v);
-        }
-    };
-    for pass in 0..2 {
-        for (n, c) in text.chars().enumerate() {
-            let g = glyph(c);
-            for (row, bits) in g.iter().enumerate() {
-                for col in 0..5 {
-                    if bits >> (4 - col) & 1 == 0 {
-                        continue;
-                    }
-                    let (px, py) = ((x0 + n * cw + col * k) as isize, (y0 + row * k) as isize);
-                    for dy in 0..k as isize {
-                        for dx in 0..k as isize {
-                            if pass == 0 {
-                                // The outline: one step around.
-                                for oy in -(k as isize)..=(k as isize) {
-                                    for ox in -(k as isize)..=(k as isize) {
-                                        put(rgb, px + dx + ox, py + dy + oy, 0);
-                                    }
-                                }
-                            } else {
-                                put(rgb, px + dx, py + dy, 235);
-                            }
-                        }
-                    }
-                }
+    let y = h.saturating_sub(crate::overlay::text_height(k) + 4 * k);
+    crate::overlay::draw_text_rgb8(rgb, w, h, text, 4 * k as isize, y as isize, k);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::globe::lon_lat;
+    use std::f64::consts::PI;
+
+    const W: usize = 220;
+    const H: usize = 200;
+
+    /// A banded, spotted Jupiter seen with `globe`, turned by `minutes` of rotation.
+    fn planet(globe: Globe, minutes: f64, seed: u64) -> Image {
+        let proj = Projection::new(0.0, 0.935);
+        let turn = 2.0 * PI * minutes / 60.0 / crate::derotation::JUPITER_SYSTEM_II_HOURS;
+        let surface = |lon: f64, lat: f64| {
+            let mut v = 0.8 + 0.08 * (lat * 9.0).sin() + 0.05 * (lat * 23.0 + 0.5).cos();
+            for (sl, sb, a, amp) in [(0.0, -0.35, 0.12, -0.35), (0.7, 0.3, 0.07, -0.3), (-0.6, 0.05, 0.06, 0.25), (1.2, -0.2, 0.08, -0.3), (-1.1, 0.25, 0.07, -0.3)] {
+                let dl = (lon - sl + PI).rem_euclid(2.0 * PI) - PI;
+                v += amp * (-(dl / a).powi(2) / 2.0 - ((lat - sb) / a).powi(2) / 2.0).exp();
             }
+            v + 0.04 * (lon * 31.0).sin() * (lat * 27.0).cos()
+        };
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let plane: Vec<f32> = (0..W * H)
+            .map(|i| {
+                let (u, v) = globe.to_plane((i % W) as f32 + 0.5, (i / W) as f32 + 0.5);
+                let value = match proj.to_globe(u, v) {
+                    Some(p) => {
+                        let (_, mu) = proj.to_plane(p);
+                        let (alpha, lat) = lon_lat(p, 0.935);
+                        0.02 + 0.8 * surface(alpha - turn, lat) * mu.max(0.0).powf(0.35)
+                    }
+                    None => 0.02,
+                };
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (value + 0.008 * (((state >> 33) as f64 / (1u64 << 31) as f64) - 0.5)) as f32
+            })
+            .collect();
+        let plane = crate::mask::gaussian_approx(&plane, W, H, 1.4);
+        Image::new(W, H, vec![plane.clone(), plane.clone(), plane], 16)
+    }
+
+    fn at_minute(m: f64) -> Moment {
+        Moment::from_julian(Moment { year: 2026, month: 1, day: 10, hour: 22, minute: 0, second: 0.0 }.julian() + m / 1440.0)
+    }
+
+    fn globe(dx: f32, angle_deg: f32) -> Globe {
+        Globe { cx: 110.0 + dx, cy: 100.0, radius: 80.0, angle: angle_deg.to_radians() }
+    }
+
+    fn shots(minutes: &[f64]) -> Vec<Shot> {
+        minutes.iter().enumerate().map(|(k, &m)| Shot::from_image(Arc::new(planet(globe(k as f32 * 1.3 - 1.0, 1.5 - k as f32), m, k as u64 + 1)), Some(at_minute(m)))).collect()
+    }
+
+    /// RMS difference inside 80 % of the globe centred in `view`.
+    fn rms(a: &Image, b: &Image, g: Globe) -> f32 {
+        let w = a.width();
+        let inside: Vec<usize> = (0..w * a.height()).filter(|&i| ((i % w) as f32 + 0.5 - g.cx).hypot((i / w) as f32 + 0.5 - g.cy) < 0.8 * g.radius).collect();
+        let (pa, pb) = (&a.channels()[0], &b.channels()[0]);
+        (inside.iter().map(|&i| (pa[i] - pb[i]).powi(2)).sum::<f32>() / inside.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn cycle_positions() {
+        assert_eq!(cycle_frames(2.0, 10.0, false), 20);
+        let n = cycle_frames(2.0, 10.0, true);
+        assert_eq!(n % 2, 0);
+        assert_eq!(cycle_position(0, n, true, false), 0.0);
+        assert_eq!(cycle_position(n / 2, n, true, false), 1.0);
+        assert!(cycle_position(n - 1, n, true, false) < 0.2);
+        assert_eq!(cycle_position(19, 20, false, false), 1.0);
+        assert_eq!(cycle_position(10, 20, false, true), 0.5);
+    }
+
+    /// The globe mode on the new derotation: the first and last frames are the first and last
+    /// shots (turned to their own instants), the middle one the planet at the middle instant,
+    /// with the times of the shots on the labels.
+    #[test]
+    fn globe_frames_follow_the_rotation() {
+        let minutes = [-8.0, 0.0, 8.0];
+        let shots = shots(&minutes);
+        let opts = Options { body: Some(Body::Jupiter), seconds: 2.0, fps: 10.0, ping_pong: false, crop: true, size: 0, ..Default::default() };
+        let plan = Plan::new(&shots, &opts).unwrap();
+        assert_eq!(plan.mode(), Interpolation::Globe);
+        assert_eq!(plan.mirrored(), Some(false));
+        assert!((plan.span_minutes().unwrap() - 16.0).abs() < 0.01);
+        let n = plan.frames();
+        let (w, h) = plan.size();
+        assert_eq!(w, h);
+        let g = Globe { cx: w as f32 / 2.0, cy: h as f32 / 2.0, ..plan.view.globe };
+        // The truth seen in the plan's window (centred, the grid shot's direction).
+        let truth = |m: f64| {
+            let full = planet(Globe { cx: 110.0, cy: 100.0, radius: 80.0, angle: g.angle }, m, 50);
+            register(&full, &Globe { cx: 110.0, cy: 100.0, radius: 80.0, angle: g.angle }, [1.0; 3], &plan.view)
+        };
+        for (k, m) in [(0, -8.0), (n / 2, 0.0), (n - 1, 8.0)] {
+            let frame = plan.render(k);
+            assert_eq!((frame.width(), frame.height()), (w, h));
+            let other = if m < 8.0 { m + 8.0 } else { m - 8.0 };
+            let (right, wrong) = (rms(&frame, &truth(m), g), rms(&frame, &truth(other), g));
+            assert!(right < 0.6 * wrong, "frame {k} (minute {m}): {right} vs {wrong}");
+            let t = plan.moment(k).unwrap();
+            assert!((t.julian() - at_minute(m).julian()).abs() * 1440.0 < 0.6, "frame {k}: {:?}", t);
         }
+    }
+
+    /// Without a planet that turns, the shots are registered and the optical flow carries them.
+    #[test]
+    fn flow_and_fade_without_rotation() {
+        let shots = shots(&[0.0, 6.0, 12.0]);
+        for (mode, expected) in [(Interpolation::Auto, Interpolation::Flow), (Interpolation::Fade, Interpolation::Fade)] {
+            let opts = Options { body: Some(Body::Moon), interpolation: mode, seconds: 1.0, fps: 10.0, size: 120, ..Default::default() };
+            let plan = Plan::new(&shots, &opts).unwrap();
+            assert_eq!(plan.mode(), expected);
+            assert!(plan.size().0 <= 120 && plan.size().1 <= 120);
+            let f = plan.render(3);
+            assert!(f.channels()[0].iter().all(|v| v.is_finite()));
+            assert!(plan.moment(0).is_some());
+        }
+        assert_eq!(Plan::new(&shots, &Options { body: Some(Body::Moon), interpolation: Interpolation::Globe, ..Default::default() }).err(), Some(Error::NotGlobe));
+        assert_eq!(Plan::new(&shots[..1], &Options::default()).err(), Some(Error::TooFew));
+    }
+
+    /// The turning globe from a derotation's map: a full turn loops, the covered sweep stays on
+    /// the longitudes seen, the sky comes from the sum.
+    #[test]
+    fn spinning_globe_from_the_map() {
+        let shots = shots(&[-8.0, 0.0, 8.0]);
+        let captures: Vec<Capture> = shots.iter().map(|s| Capture { image: &s.image, time: s.time, globe: None }).collect();
+        let settings = auto::Settings::new(Body::Jupiter);
+        let prepared = auto::prepare_all(&captures, &settings, &|_| {}).unwrap();
+        let solution = auto::solve(&captures, &prepared, &settings).unwrap();
+        let grid = solution.frames[solution.grid].globe;
+        let map = Arc::new(auto::planet_map(&captures, &prepared, &solution, Spin::map_width(grid.radius)).unwrap());
+        let sum = auto::render(&captures, &prepared, &solution, 1.0, None).unwrap();
+        let (lo, hi) = Spin::covered(&map);
+        assert!(lo < -40.0 && hi > 40.0 && hi - lo < 200.0, "{lo} {hi}");
+        let opts = Options { seconds: 2.0, fps: 10.0, ping_pong: false, size: 0, ..Default::default() };
+        let full = Spin::new(Arc::clone(&map), &sum, grid, Body::Jupiter, &opts, Sweep::Full);
+        assert_eq!(full.frames(), 20);
+        assert_eq!(full.turn(0), 0.0);
+        assert!((full.turn(10) - 180.0).abs() < 1e-9);
+        // At turn 0 the globe is the sum.
+        let first = full.render(0);
+        let g = Globe { cx: first.width() as f32 / 2.0, cy: first.height() as f32 / 2.0, ..full.view.globe };
+        let sum_view = register(&sum, &grid, [1.0; 3], &full.view);
+        assert!(rms(&first, &sum_view, g) < 0.03, "{}", rms(&first, &sum_view, g));
+        // Half a turn later the far side, unseen: darker, smooth (the latitudes' mean).
+        let far = full.render(10);
+        let mean = |img: &Image| img.channels()[0].iter().sum::<f32>() / img.channels()[0].len() as f32;
+        assert!(mean(&far) < mean(&first));
+        let later = full.moment(10).unwrap();
+        assert!((later.julian() - solution.moment.unwrap().julian()) * 24.0 - map.period_hours / 2.0 < 1e-6);
+        let covered = Spin::new(map, &sum, grid, Body::Jupiter, &Options { ping_pong: true, ..opts }, Sweep::Covered);
+        assert!((covered.turn(0) + hi).abs() < 1e-9 && (covered.turn(covered.frames() / 2) + lo).abs() < 1e-9);
     }
 }
