@@ -46,7 +46,12 @@ fn one() -> f32 {
 }
 
 impl Placement {
-    pub const IDENTITY: Placement = Placement { x: 0.0, y: 0.0, angle: 0.0, scale: 1.0 };
+    pub const IDENTITY: Placement = Placement {
+        x: 0.0,
+        y: 0.0,
+        angle: 0.0,
+        scale: 1.0,
+    };
 
     /// A rotation and translation, without change of scale.
     pub fn rigid(x: f32, y: f32, angle: f32) -> Placement {
@@ -68,7 +73,12 @@ impl Placement {
     /// `self` after `inner`: a point of `inner`'s frame placed by `inner`, then by `self`.
     pub fn then(&self, inner: &Placement) -> Placement {
         let [x, y] = self.apply([inner.x, inner.y]);
-        Placement { x, y, angle: self.angle + inner.angle, scale: self.scale * inner.scale }
+        Placement {
+            x,
+            y,
+            angle: self.angle + inner.angle,
+            scale: self.scale * inner.scale,
+        }
     }
 }
 
@@ -98,7 +108,12 @@ pub struct MosaicParams {
 
 impl Default for MosaicParams {
     fn default() -> Self {
-        Self { feather: 80.0, match_brightness: true, prefer_sharp: true, crop_empty: false }
+        Self {
+            feather: 80.0,
+            match_brightness: true,
+            prefer_sharp: true,
+            crop_empty: false,
+        }
     }
 }
 
@@ -111,7 +126,18 @@ pub struct Mosaic {
 
 impl Mosaic {
     pub fn new(paths: Vec<PathBuf>) -> Self {
-        Self { tiles: paths.into_iter().map(|path| MosaicTile { path, enabled: true, placement: None, gain: [1.0; 3] }).collect(), params: MosaicParams::default() }
+        Self {
+            tiles: paths
+                .into_iter()
+                .map(|path| MosaicTile {
+                    path,
+                    enabled: true,
+                    placement: None,
+                    gain: [1.0; 3],
+                })
+                .collect(),
+            params: MosaicParams::default(),
+        }
     }
 }
 
@@ -145,18 +171,30 @@ pub struct Plane {
 
 impl Plane {
     pub fn luminance(img: &Image) -> Plane {
-        Plane { data: working_planes(img, ColorMode::Luminance).swap_remove(0), w: img.width(), h: img.height() }
+        Plane {
+            data: working_planes(img, ColorMode::Luminance).swap_remove(0),
+            w: img.width(),
+            h: img.height(),
+        }
     }
 
     fn reduced(&self, f: usize) -> Plane {
         let data = crate::image::downscale_plane(&self.data, self.w, self.h, f);
-        Plane { data, w: (self.w / f).max(1), h: (self.h / f).max(1) }
+        Plane {
+            data,
+            w: (self.w / f).max(1),
+            h: (self.h / f).max(1),
+        }
     }
 
     /// Without its smooth part: what is left after subtracting a blurred copy.
     fn detail(&self) -> Plane {
         let smooth = crate::mask::gaussian_approx(&self.data, self.w, self.h, 3.0);
-        Plane { data: self.data.iter().zip(&smooth).map(|(v, s)| v - s).collect(), w: self.w, h: self.h }
+        Plane {
+            data: self.data.iter().zip(&smooth).map(|(v, s)| v - s).collect(),
+            w: self.w,
+            h: self.h,
+        }
     }
 
     /// Without slow brightness variation (vignetting, haze): the plane minus a wide blur,
@@ -164,7 +202,11 @@ impl Plane {
     fn flattened(&self) -> Plane {
         let sigma = (self.w.min(self.h) as f32 / 12.0).max(4.0);
         let smooth = crate::mask::gaussian_approx(&self.data, self.w, self.h, sigma);
-        Plane { data: self.data.iter().zip(&smooth).map(|(v, s)| v - 0.9 * s).collect(), w: self.w, h: self.h }
+        Plane {
+            data: self.data.iter().zip(&smooth).map(|(v, s)| v - 0.9 * s).collect(),
+            w: self.w,
+            h: self.h,
+        }
     }
 
     /// Bilinear sample; `None` outside.
@@ -204,7 +246,18 @@ pub fn match_pair_checked(a: &Plane, b: &Plane) -> Result<PairMatch, Option<f32>
     // passably even where frames don't match.
     let g = (f / 2).max(1);
     let (da, db) = (a.reduced(g).detail(), b.reduced(g).detail());
-    let score_of = |p: &Placement| overlap_correlation(&da, &db, &Placement { x: p.x / g as f32, y: p.y / g as f32, ..*p }, 1);
+    let score_of = |p: &Placement| {
+        overlap_correlation(
+            &da,
+            &db,
+            &Placement {
+                x: p.x / g as f32,
+                y: p.y / g as f32,
+                ..*p
+            },
+            1,
+        )
+    };
     let mut score = score_of(&placement).ok_or(None)?;
     // Then with the scale free too (refocusing between panels): kept only if the detail matches
     // better, since moving shadows or refraction can also pull the fitted scale a little.
@@ -234,7 +287,12 @@ pub fn match_pair_checked(a: &Plane, b: &Plane) -> Result<PairMatch, Option<f32>
         }
     }
     let share = inside as f32 / (N * N) as f32 * (b.w * b.h) as f32 / (a.w * a.h).min(b.w * b.h) as f32;
-    Ok(PairMatch { placement, score, overlap: [x0, y0, x1, y1], share: share.min(1.0) })
+    Ok(PairMatch {
+        placement,
+        score,
+        overlap: [x0, y0, x1, y1],
+        share: share.min(1.0),
+    })
 }
 
 /// Placement of `b` on `a` (reduced copies): the best of the strongest phase-correlation
@@ -364,8 +422,14 @@ fn overlap_correlation(a: &Plane, b: &Plane, placement: &Placement, step: usize)
 fn refine(a: &Plane, b: &Plane, current: Placement, free_scale: bool) -> Option<Placement> {
     // The overlap's bounding box in `a`.
     let corners = [[0.0, 0.0], [b.w as f32, 0.0], [0.0, b.h as f32], [b.w as f32, b.h as f32]].map(|p| current.apply(p));
-    let (x0, x1) = (corners.iter().map(|c| c[0]).fold(f32::MAX, f32::min).max(0.0), corners.iter().map(|c| c[0]).fold(f32::MIN, f32::max).min(a.w as f32));
-    let (y0, y1) = (corners.iter().map(|c| c[1]).fold(f32::MAX, f32::min).max(0.0), corners.iter().map(|c| c[1]).fold(f32::MIN, f32::max).min(a.h as f32));
+    let (x0, x1) = (
+        corners.iter().map(|c| c[0]).fold(f32::MAX, f32::min).max(0.0),
+        corners.iter().map(|c| c[0]).fold(f32::MIN, f32::max).min(a.w as f32),
+    );
+    let (y0, y1) = (
+        corners.iter().map(|c| c[1]).fold(f32::MAX, f32::min).max(0.0),
+        corners.iter().map(|c| c[1]).fold(f32::MIN, f32::max).min(a.h as f32),
+    );
     // Patches as large as a narrow overlap allows (at least 32 px), at most 256.
     let narrow = (x1 - x0).min(y1 - y0);
     let side = ((narrow / 2.5).max((narrow * 0.8).min(64.0)) as usize).min(256) & !1;
@@ -374,8 +438,10 @@ fn refine(a: &Plane, b: &Plane, current: Placement, free_scale: bool) -> Option<
     }
     let plan = FftConvolver::plan(side, side);
     let half = side as f32 / 2.0;
-    let centres: Vec<[f32; 2]> =
-        (0..4).flat_map(|j| (0..4).map(move |i| (i, j))).map(|(i, j)| [x0 + half + (x1 - x0 - side as f32) * i as f32 / 3.0, y0 + half + (y1 - y0 - side as f32) * j as f32 / 3.0]).collect();
+    let centres: Vec<[f32; 2]> = (0..4)
+        .flat_map(|j| (0..4).map(move |i| (i, j)))
+        .map(|(i, j)| [x0 + half + (x1 - x0 - side as f32) * i as f32 / 3.0, y0 + half + (y1 - y0 - side as f32) * j as f32 / 3.0])
+        .collect();
     let pairs: Vec<([f32; 2], [f32; 2])> = centres
         .par_iter()
         .filter_map(|&c| {
@@ -444,7 +510,12 @@ fn rigid_fit(pairs: &[([f32; 2], [f32; 2])], free_scale: bool) -> Option<Placeme
     }
     let scale = scale.clamp(1.0 / MAX_SCALE as f64, MAX_SCALE as f64);
     let (s, c) = angle.sin_cos();
-    Some(Placement { x: (qx - scale * (c * px - s * py)) as f32, y: (qy - scale * (s * px + c * py)) as f32, angle: angle as f32, scale: scale as f32 })
+    Some(Placement {
+        x: (qx - scale * (c * px - s * py)) as f32,
+        y: (qy - scale * (s * px + c * py)) as f32,
+        angle: angle as f32,
+        scale: scale as f32,
+    })
 }
 
 /// Largest change of image scale between frames that the alignment follows (refocusing).
@@ -472,7 +543,10 @@ pub fn match_from(planes: &[Option<&Plane>], from: usize, report: &(dyn Fn(usize
 /// detail correlation found (to tell the user why a frame is left out).
 pub fn match_from_checked(planes: &[Option<&Plane>], from: usize, report: &(dyn Fn(usize, usize) + Sync)) -> (Vec<((usize, usize), PairMatch)>, Vec<((usize, usize), f32)>) {
     let n = planes.len();
-    let pairs: Vec<(usize, usize)> = (0..n).flat_map(|i| (from.max(i + 1)..n).map(move |j| (i, j))).filter(|&(i, j)| planes[i].is_some() && planes[j].is_some()).collect();
+    let pairs: Vec<(usize, usize)> = (0..n)
+        .flat_map(|i| (from.max(i + 1)..n).map(move |j| (i, j)))
+        .filter(|&(i, j)| planes[i].is_some() && planes[j].is_some())
+        .collect();
     let done = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<((usize, usize), Result<PairMatch, Option<f32>>)> = pairs
         .par_iter()
@@ -511,7 +585,10 @@ pub fn adjust(enabled: &[bool], matches: &[((usize, usize), PairMatch)], placed:
     let Some(root) = placed.iter().zip(enabled).position(|(p, &e)| e && p.is_some_and(|p| p == Placement::IDENTITY)) else {
         return placed;
     };
-    let usable: Vec<&((usize, usize), PairMatch)> = matches.iter().filter(|((i, j), _)| enabled[*i] && enabled[*j] && placed[*i].is_some() && placed[*j].is_some()).collect();
+    let usable: Vec<&((usize, usize), PairMatch)> = matches
+        .iter()
+        .filter(|((i, j), _)| enabled[*i] && enabled[*j] && placed[*i].is_some() && placed[*j].is_some())
+        .collect();
     // Only worth it when some frame is reached by more than one overlap.
     let frames: Vec<usize> = (0..placed.len()).filter(|&k| enabled[k] && placed[k].is_some() && k != root).collect();
     if usable.len() <= frames.len() || frames.is_empty() {
@@ -522,10 +599,18 @@ pub fn adjust(enabled: &[bool], matches: &[((usize, usize), PairMatch)], placed:
     for _round in 0..3 {
         let Some(solved) = solve_placements(root, &frames, &usable, &keep, &placed) else { break };
         // Residual of every overlap under the solution (px, worst of its points).
-        let residuals: Vec<f32> = usable.iter().map(|((i, j), m)| pair_points(m).iter().map(|&p| {
-            let (qa, qb) = (solved[*i].expect("placed").apply(m.placement.apply(p)), solved[*j].expect("placed").apply(p));
-            (qa[0] - qb[0]).hypot(qa[1] - qb[1])
-        }).fold(0.0f32, f32::max)).collect();
+        let residuals: Vec<f32> = usable
+            .iter()
+            .map(|((i, j), m)| {
+                pair_points(m)
+                    .iter()
+                    .map(|&p| {
+                        let (qa, qb) = (solved[*i].expect("placed").apply(m.placement.apply(p)), solved[*j].expect("placed").apply(p));
+                        (qa[0] - qb[0]).hypot(qa[1] - qb[1])
+                    })
+                    .fold(0.0f32, f32::max)
+            })
+            .collect();
         result = solved;
         // Drop the worst disagreeing overlap if every frame keeps another one.
         let worst = (0..usable.len()).filter(|&e| keep[e] && residuals[e] > 3.0).max_by(|&a, &b| residuals[a].total_cmp(&residuals[b]));
@@ -543,7 +628,9 @@ pub fn adjust(enabled: &[bool], matches: &[((usize, usize), PairMatch)], placed:
 /// Points of an overlap (in the second frame) used to tie the two frames together.
 fn pair_points(m: &PairMatch) -> Vec<[f32; 2]> {
     let [x0, y0, x1, y1] = m.overlap;
-    (0..3).flat_map(|j| (0..3).map(move |i| [x0 + (x1 - x0) * (0.1 + 0.4 * i as f32), y0 + (y1 - y0) * (0.1 + 0.4 * j as f32)])).collect()
+    (0..3)
+        .flat_map(|j| (0..3).map(move |i| [x0 + (x1 - x0) * (0.1 + 0.4 * i as f32), y0 + (y1 - y0) * (0.1 + 0.4 * j as f32)]))
+        .collect()
 }
 
 /// Least-squares placements of `frames` (each q = [a −b; b a]·p + t) from the kept overlaps.
@@ -609,7 +696,12 @@ fn solve_placements(root: usize, frames: &[usize], usable: &[&((usize, usize), P
         if !(1.0 / MAX_SCALE as f64 - 0.01..=MAX_SCALE as f64 + 0.01).contains(&scale) {
             return None;
         }
-        out[k] = Some(Placement { x: (x[4 * f + 2] * UNIT) as f32, y: (x[4 * f + 3] * UNIT) as f32, angle: b.atan2(a) as f32, scale: scale as f32 });
+        out[k] = Some(Placement {
+            x: (x[4 * f + 2] * UNIT) as f32,
+            y: (x[4 * f + 3] * UNIT) as f32,
+            angle: b.atan2(a) as f32,
+            scale: scale as f32,
+        });
     }
     Some(out)
 }
@@ -670,7 +762,12 @@ pub fn extend(enabled: &[bool], matches: &[((usize, usize), PairMatch)], mut pla
 }
 
 fn inverse(p: &Placement) -> Placement {
-    let inv = Placement { x: 0.0, y: 0.0, angle: -p.angle, scale: 1.0 / p.scale };
+    let inv = Placement {
+        x: 0.0,
+        y: 0.0,
+        angle: -p.angle,
+        scale: 1.0 / p.scale,
+    };
     let [x, y] = inv.apply([-p.x, -p.y]);
     Placement { x, y, ..inv }
 }
@@ -803,7 +900,10 @@ struct Shade {
     plane: [[f32; 3]; 3],
     offset: [f32; 3],
 }
-const NO_SHADE: Shade = Shade { plane: [[1.0; 3], [0.0; 3], [0.0; 3]], offset: [0.0; 3] };
+const NO_SHADE: Shade = Shade {
+    plane: [[1.0; 3], [0.0; 3], [0.0; 3]],
+    offset: [0.0; 3],
+};
 
 fn shade_at(s: &Shade, c: usize, u: f32, v: f32) -> f32 {
     (s.plane[0][c] + s.plane[1][c] * u + s.plane[2][c] * v).clamp(0.7, 1.4)
@@ -957,7 +1057,13 @@ fn fit_flat(tiles: &mut [Tile]) {
         return;
     }
     for p in 0..m {
-        a[p][p] += if p >= n { 0.03 * total } else if p == k_at { 1e-4 * total } else { 1e-6 * total };
+        a[p][p] += if p >= n {
+            0.03 * total
+        } else if p == k_at {
+            1e-4 * total
+        } else {
+            1e-6 * total
+        };
     }
     let Some(x) = solve_dense(a, r) else { return };
     let k = (x[k_at] as f32).clamp(-MAX_VIGNETTE, 0.2);
@@ -1155,7 +1261,15 @@ pub fn compose(images: &[Option<&Image>], placements: &[Option<Placement>], gain
         .zip(&sharpness)
         .map(|(&i, &q)| {
             let img = images[i].expect("used");
-            Tile { img, place: placements[i].expect("used"), gain: if params.match_brightness { gains[i] } else { [1.0; 3] }, quality: (q / sharpest).powi(4).max(1e-3), margin: margins(img), shade: NO_SHADE, flat: [0.0; 4] }
+            Tile {
+                img,
+                place: placements[i].expect("used"),
+                gain: if params.match_brightness { gains[i] } else { [1.0; 3] },
+                quality: (q / sharpest).powi(4).max(1e-3),
+                margin: margins(img),
+                shade: NO_SHADE,
+                flat: [0.0; 4],
+            }
         })
         .collect();
     if params.match_brightness {
@@ -1226,7 +1340,13 @@ pub fn compose(images: &[Option<&Image>], placements: &[Option<Placement>], gain
             let (x, y) = (i % bw + bx, i / bw + by);
             let d = dist[i];
             let ws = wsum[y * w + x];
-            std::array::from_fn(|b| if ws[b] > 0.0 { band_weight(d, feather, b) * if b == BANDS - 1 { t.quality } else { 1.0 } / ws[b] } else { 0.0 })
+            std::array::from_fn(|b| {
+                if ws[b] > 0.0 {
+                    band_weight(d, feather, b) * if b == BANDS - 1 { t.quality } else { 1.0 } / ws[b]
+                } else {
+                    0.0
+                }
+            })
         };
         for c in 0..channels {
             let coarse = blur_masked(&vals[c], &mask, bw, bh, sigma[0]);
@@ -1288,22 +1408,30 @@ pub fn covered_rect(images: &[Option<&Image>], placements: &[Option<Placement>])
     let sizes: Vec<(usize, usize)> = images.iter().map(|i| i.map_or((0, 0), |i| (i.width(), i.height()))).collect();
     let used: Vec<Option<Placement>> = placements.iter().zip(images).map(|(p, i)| p.filter(|_| i.is_some())).collect();
     let (ox, oy, w, h) = bounds(&sizes, &used)?;
-    let frames: Vec<(Placement, [f32; 4], (f32, f32))> =
-        images.iter().zip(&used).filter_map(|(i, p)| {
+    let frames: Vec<(Placement, [f32; 4], (f32, f32))> = images
+        .iter()
+        .zip(&used)
+        .filter_map(|(i, p)| {
             let img = (*i)?;
             Some(((*p)?, margins(img), (img.width() as f32, img.height() as f32)))
-        }).collect();
+        })
+        .collect();
     // Coverage on a grid of cells; a cell counts when its four corners are inside some frame.
     let cell = (w.max(h) as f32 / 700.0).ceil().max(1.0);
     let (gw, gh) = ((w as f32 / cell).floor() as usize, (h as f32 / cell).floor() as usize);
     if gw == 0 || gh == 0 {
         return None;
     }
-    let inside = |x: f32, y: f32| frames.iter().any(|(p, m, (fw, fh))| {
-        let t = p.invert([x, y]);
-        edge_distance(m, *fw, *fh, t[0], t[1]) > 0.0
-    });
-    let corner: Vec<bool> = (0..(gw + 1) * (gh + 1)).into_par_iter().map(|i| inside(ox + (i % (gw + 1)) as f32 * cell, oy + (i / (gw + 1)) as f32 * cell)).collect();
+    let inside = |x: f32, y: f32| {
+        frames.iter().any(|(p, m, (fw, fh))| {
+            let t = p.invert([x, y]);
+            edge_distance(m, *fw, *fh, t[0], t[1]) > 0.0
+        })
+    };
+    let corner: Vec<bool> = (0..(gw + 1) * (gh + 1))
+        .into_par_iter()
+        .map(|i| inside(ox + (i % (gw + 1)) as f32 * cell, oy + (i / (gw + 1)) as f32 * cell))
+        .collect();
     let full = |x: usize, y: usize| corner[y * (gw + 1) + x] && corner[y * (gw + 1) + x + 1] && corner[(y + 1) * (gw + 1) + x] && corner[(y + 1) * (gw + 1) + x + 1];
     // Largest rectangle of full cells: row by row, the histogram of full cells above.
     let mut heights = vec![0usize; gw];
@@ -1356,4 +1484,164 @@ fn bilinear(img: &Image, x: f32, y: f32) -> [f32; 3] {
         *o = crate::image::bilinear_clamped(plane, w, h, x, y);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A textured scene (blurred noise on a soft gradient), `w`×`h`, values in about 0.2‥0.8.
+    fn scene(w: usize, h: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        let noise: Vec<f32> = (0..w * h)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (s >> 8) as f32 / (1u32 << 24) as f32
+            })
+            .collect();
+        let fine = crate::mask::gaussian_approx(&noise, w, h, 2.0);
+        let coarse = crate::mask::gaussian_approx(&noise, w, h, 12.0);
+        (0..w * h).map(|i| (0.5 + 2.5 * (fine[i] - 0.5) + 6.0 * (coarse[i] - 0.5)).clamp(0.05, 0.95)).collect()
+    }
+
+    /// A `pw`×`ph` frame of `src` (`sw` wide) where frame point p shows src point `place`(p),
+    /// with brightness × `gain` and + `veil`.
+    fn frame(src: &[f32], sw: usize, sh: usize, pw: usize, ph: usize, place: Placement, gain: f32, veil: f32) -> Image {
+        let data = (0..pw * ph)
+            .map(|i| {
+                let q = place.apply([(i % pw) as f32 + 0.5, (i / pw) as f32 + 0.5]);
+                crate::image::bilinear_clamped(src, sw, sh, q[0], q[1]) * gain + veil
+            })
+            .collect();
+        Image::new(pw, ph, vec![data], 16)
+    }
+
+    fn corner_error(found: &Placement, truth: &Placement, w: f32, h: f32) -> f32 {
+        [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]]
+            .iter()
+            .map(|&c| {
+                let (a, b) = (found.apply(c), truth.apply(c));
+                (a[0] - b[0]).hypot(a[1] - b[1])
+            })
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn placement_with_scale_composes_and_inverts() {
+        let a = Placement {
+            x: 10.0,
+            y: -4.0,
+            angle: 0.02,
+            scale: 1.01,
+        };
+        let b = Placement {
+            x: -3.0,
+            y: 7.0,
+            angle: -0.05,
+            scale: 0.98,
+        };
+        let p = [123.0, 45.0];
+        let via = a.apply(b.apply(p));
+        let direct = a.then(&b).apply(p);
+        assert!((via[0] - direct[0]).abs() < 1e-3 && (via[1] - direct[1]).abs() < 1e-3);
+        let back = inverse(&a).apply(a.apply(p));
+        assert!((back[0] - p[0]).abs() < 1e-3 && (back[1] - p[1]).abs() < 1e-3);
+        let inv = a.invert(a.apply(p));
+        assert!((inv[0] - p[0]).abs() < 1e-3 && (inv[1] - p[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn finds_a_slightly_turned_and_scaled_frame() {
+        let (sw, sh) = (1100, 700);
+        let src = scene(sw, sh, 7);
+        let pa = Placement::rigid(40.0, 50.0, 0.0);
+        let pb = Placement {
+            x: 380.0,
+            y: 70.0,
+            angle: 1.5f32.to_radians(),
+            scale: 1.02,
+        };
+        let a = frame(&src, sw, sh, 600, 540, pa, 1.0, 0.0);
+        let b = frame(&src, sw, sh, 560, 540, pb, 1.0, 0.0);
+        let m = match_pair(&Plane::luminance(&a), &Plane::luminance(&b)).expect("overlap found");
+        // Truth: b's point p sits at a's pa⁻¹(pb(p)).
+        let truth = inverse(&pa).then(&pb);
+        let err = corner_error(&m.placement, &truth, 560.0, 540.0);
+        assert!(err < 0.6, "corner error {err} px, found {:?}, truth {truth:?}", m.placement);
+        assert!((m.placement.scale - 1.02).abs() < 0.003);
+        assert!(m.share > 0.1 && m.share < 0.5, "share {}", m.share);
+    }
+
+    #[test]
+    fn unrelated_frames_say_how_close_they_came() {
+        let a = Image::new(300, 300, vec![scene(300, 300, 1)], 16);
+        let b = Image::new(300, 300, vec![scene(300, 300, 2)], 16);
+        match match_pair_checked(&Plane::luminance(&a), &Plane::luminance(&b)) {
+            Ok(m) => panic!("matched unrelated frames: {m:?}"),
+            Err(score) => assert!(score.is_none_or(|s| s < MIN_SCORE)),
+        }
+    }
+
+    #[test]
+    fn adjustment_spreads_a_loop_disagreement() {
+        let pm = |x: f32, y: f32| PairMatch {
+            placement: Placement::rigid(x, y, 0.0),
+            score: 0.9,
+            overlap: [0.0, 0.0, 200.0, 200.0],
+            share: 0.3,
+        };
+        // 0→1 and 1→2 say 2 is at (600, 0); 0→2 says (604, 0).
+        let matches = vec![((0, 1), pm(300.0, 0.0)), ((1, 2), pm(300.0, 0.0)), ((0, 2), pm(604.0, 0.0))];
+        let placed = tree(&[true; 3], &matches);
+        let x2 = placed[2].unwrap().x;
+        assert!(x2 > 600.5 && x2 < 603.5, "x2 = {x2}");
+        assert_eq!(placed[0], Some(Placement::IDENTITY));
+    }
+
+    #[test]
+    fn evens_out_a_veil_and_a_gain() {
+        let (sw, sh) = (900, 500);
+        let src = scene(sw, sh, 3);
+        let (pa, pb) = (Placement::rigid(20.0, 40.0, 0.0), Placement::rigid(400.0, 40.0, 0.0));
+        let a = frame(&src, sw, sh, 480, 420, pa, 1.0, 0.0);
+        let b = frame(&src, sw, sh, 480, 420, pb, 0.8, 0.04);
+        let images = [Some(&a), Some(&b)];
+        let placements = [Some(Placement::IDENTITY), Some(inverse(&pa).then(&pb))];
+        let gains = brightness(&images, &placements);
+        let joined = compose(
+            &images,
+            &placements,
+            &gains,
+            &MosaicParams {
+                prefer_sharp: false,
+                ..Default::default()
+            },
+            1.0,
+        )
+        .unwrap();
+        let (ox, oy, _, _) = canvas(&images, &placements, &MosaicParams::default()).unwrap();
+        // In the part only `b` covers, the mosaic matches the scene seen through `a`'s settings.
+        let (mut err, mut n) = (0.0f64, 0);
+        for y in (60..360).step_by(5) {
+            for x in (520..820).step_by(5) {
+                let v = joined.channels()[0][(y - oy as usize) * joined.width() + (x - ox as usize)];
+                let s = pa.apply([x as f32 + 0.5, y as f32 + 0.5]);
+                let want = crate::image::bilinear_clamped(&src, sw, sh, s[0], s[1]);
+                (err, n) = (err + (v - want).abs() as f64, n + 1);
+            }
+        }
+        let err = err / n as f64;
+        assert!(err < 0.01, "mean error {err}");
+    }
+
+    #[test]
+    fn crop_keeps_the_covered_rectangle() {
+        let a = Image::new(200, 100, vec![vec![0.5; 200 * 100]], 16);
+        let b = Image::new(200, 100, vec![vec![0.5; 200 * 100]], 16);
+        let images = [Some(&a), Some(&b)];
+        let placements = [Some(Placement::IDENTITY), Some(Placement::rigid(150.0, 30.0, 0.0))];
+        let (_, y, w, h) = covered_rect(&images, &placements).unwrap();
+        // Both frames cover rows 30‥100 (less the trimmed rims) across their whole joined width.
+        assert!(w > 330 && h < 70 && h > 55 && y >= 30.0, "{w}×{h} at y {y}");
+    }
 }
