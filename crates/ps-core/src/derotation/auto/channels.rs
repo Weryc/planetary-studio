@@ -65,7 +65,7 @@ pub fn render_channel(captures: &[Capture], prepared: &[Prepared], solution: &So
     let fit = &solution.frames[index];
     let img = captures[index].image;
     let plane = &img.channels()[0];
-    let mask = globe_mask(w, h, 1.0, &out_globe, &proj, solution.body == Body::Saturn);
+    let mask = globe_mask(w, h, &out_globe, &proj, solution.body == Body::Saturn);
     let mut out = vec![0.0f32; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
         for (i, slot) in row.iter_mut().enumerate() {

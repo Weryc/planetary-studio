@@ -1079,16 +1079,16 @@ fn detail_at(img: &Image, prep: &Prepared, c: usize, s: &Seen) -> f32 {
     catmull_rom(plane, img.width(), img.height(), s.x, s.y) / prep.shading.at(c, s.mu, s.u, s.v).max(floor)
 }
 
-/// How much the derotated globe counts in each pixel of the result (`w`×`h`, drawn at `scale`
-/// on `out_globe`); the rest is the frames only aligned. 1 well inside the disk, 0 off it and on
-/// Saturn's rings in front of it, with a soft passage as wide as the blur of the images: a hard
-/// cut on the outline (or on the rings) shows as a step or a staircase, since the real edges
-/// are soft. The passage sits just inside the limb, where the derotation moves points by little
-/// and the light model is least certain, so the limb comes from the images themselves.
-pub(crate) fn globe_mask(w: usize, h: usize, scale: f32, out_globe: &Globe, proj: &Projection, rings: bool) -> Vec<f32> {
-    let r_px = (out_globe.radius * scale).max(1.0);
+/// How much the derotated globe counts in each pixel of the result (`w`×`h`, the planet's globe
+/// at `out_globe` in its pixels); the rest is the frames only aligned. 1 well inside the disk, 0
+/// off it and on Saturn's rings in front of it, with a soft passage as wide as the blur of the
+/// images: a hard cut on the outline (or on the rings) shows as a step or a staircase, since the
+/// real edges are soft. The passage sits just inside the limb, where the derotation moves points
+/// by little and the light model is least certain, so the limb comes from the images themselves.
+pub(crate) fn globe_mask(w: usize, h: usize, out_globe: &Globe, proj: &Projection, rings: bool) -> Vec<f32> {
+    let r_px = out_globe.radius.max(1.0);
     let sigma = (r_px / 150.0).max(1.0);
-    let point = |i: usize| out_globe.to_plane((i % w) as f32 / scale + 0.5 / scale, (i / w) as f32 / scale + 0.5 / scale);
+    let point = |i: usize| out_globe.to_plane((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
     // Saturn's rings in front of the globe, widened by the blur so their halo stays with them.
     let ring_zone: Vec<bool> = if rings {
         let hard: Vec<f32> = (0..w * h)
@@ -1115,25 +1115,73 @@ pub(crate) fn globe_mask(w: usize, h: usize, scale: f32, out_globe: &Globe, proj
     globe::blur(&hard, w, h, sigma).into_iter().map(|m| if m > 0.999 { 1.0 } else if m < 0.001 { 0.0 } else { m }).collect()
 }
 
+/// Dove disegnare: un riquadro di `width`×`height` pixel in cui il globo del pianeta è `globe`
+/// (centro, raggio, orientamento nei pixel del riquadro).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub width: usize,
+    pub height: usize,
+    pub globe: Globe,
+}
+
+impl View {
+    /// La griglia della ripresa `solution.grid` a `scale` (≤ 1).
+    pub fn of_grid(captures: &[Capture], solution: &Solution, scale: f32) -> Option<View> {
+        let base = captures.get(solution.grid)?.image;
+        let scale = scale.clamp(0.01, 1.0);
+        let g = solution.frames.get(solution.grid)?.globe;
+        Some(View {
+            width: ((base.width() as f32 * scale).round() as usize).max(1),
+            height: ((base.height() as f32 * scale).round() as usize).max(1),
+            globe: Globe { cx: g.cx * scale, cy: g.cy * scale, radius: g.radius * scale, angle: g.angle },
+        })
+    }
+}
+
+/// Come disegnare (oltre a dove): per la somma o per i fotogrammi di un'animazione.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look<'a> {
+    /// Sigma-clipping sul globo (da 3 riprese).
+    pub clip: Option<f32>,
+    /// Fuori dal globo vince la ripresa della griglia (le lune restano dov'erano, una sola
+    /// volta); altrimenti la media pesata delle riprese (un'animazione: le lune si muovono).
+    pub anchored: bool,
+    /// La luce da rimettere sul globo; `None` = la media delle riprese con i loro pesi.
+    pub light: Option<&'a Shading>,
+    /// Fuori dal globo ogni ripresa portata al livello di quella luce (luminosità uniforme).
+    pub even_out: bool,
+}
+
 /// La somma derotata, sulla griglia della ripresa `solution.grid` (a `scale` per un'anteprima).
 /// `clip`: sigma-clipping sul globo (da 3 riprese).
 pub fn render(captures: &[Capture], prepared: &[Prepared], solution: &Solution, scale: f32, clip: Option<f32>) -> Option<Image> {
+    let view = View::of_grid(captures, solution, scale)?;
+    render_view(captures, prepared, solution, &view, &Look { clip, anchored: true, ..Default::default() })
+}
+
+/// Le riprese all'istante della soluzione (ogni ripresa con il suo `turn_deg` e il suo peso),
+/// disegnate in `view`. Le riprese con peso 0 non contano.
+pub fn render_view(captures: &[Capture], prepared: &[Prepared], solution: &Solution, view: &View, look: &Look) -> Option<Image> {
     let grid = solution.grid;
     let base = captures.get(grid)?.image;
     let nc = base.channels().len();
-    let scale = scale.clamp(0.01, 1.0);
-    let (w, h) = (((base.width() as f32 * scale).round() as usize).max(1), ((base.height() as f32 * scale).round() as usize).max(1));
+    let (w, h) = (view.width.max(1), view.height.max(1));
     let params = &solution.params;
     let proj = Projection::new(params.tilt_deg, params.oblateness);
-    let out_globe = solution.frames[grid].globe;
-    let shading = Shading::mean(&prepared.iter().zip(&solution.frames).map(|(p, f)| (&p.shading, f.weight)).collect::<Vec<_>>())?;
-    let mask = globe_mask(w, h, scale, &out_globe, &proj, solution.body == Body::Saturn);
+    let out_globe = view.globe;
+    let mean = Shading::mean(&prepared.iter().zip(&solution.frames).map(|(p, f)| (&p.shading, f.weight)).collect::<Vec<_>>())?;
+    let shading = look.light.unwrap_or(&mean);
+    // Off the globe, each frame brought to the light's level.
+    let gains: Vec<[f32; 3]> = prepared
+        .iter()
+        .map(|p| std::array::from_fn(|c| if look.even_out { (shading.level(c) / p.shading.level(c).max(1e-6)).clamp(0.2, 5.0) } else { 1.0 }))
+        .collect();
+    let mask = globe_mask(w, h, &out_globe, &proj, solution.body == Body::Saturn);
     let mut out = vec![0.0f32; w * h * nc];
     out.par_chunks_mut(w * nc).enumerate().for_each(|(j, row)| {
         let mut samples: Vec<([f32; 3], f32)> = Vec::with_capacity(captures.len());
         for i in 0..w {
-            let (x, y) = ((i as f32 + 0.5) / scale, (j as f32 + 0.5) / scale);
-            let (u, v) = out_globe.to_plane(x, y);
+            let (u, v) = out_globe.to_plane(i as f32 + 0.5, j as f32 + 0.5);
             let on_globe = mask[j * w + i];
             let mut globe_value = [0.0f32; 3];
             let mut have_globe = false;
@@ -1157,37 +1205,45 @@ pub fn render(captures: &[Capture], prepared: &[Prepared], solution: &Solution, 
                 if !samples.is_empty() {
                     have_globe = true;
                     for c in 0..nc {
-                        globe_value[c] = combine(&samples, c, clip) * shading.at(c, proj.to_plane(p).1.max(0.0), u, v);
+                        globe_value[c] = combine(&samples, c, look.clip) * shading.at(c, proj.to_plane(p).1.max(0.0), u, v);
                     }
                 }
             }
-            // Off the globe (and the rings): only aligned; moons and anything that moves stay
-            // as in the grid frame.
+            // Off the globe (and the rings): only aligned; for a sum, moons and anything that
+            // moves stay as in the grid frame.
             let mut rigid = [0.0f32; 3];
             if on_globe < 1.0 || !have_globe {
-                let anchor: Vec<f32> = {
+                let anchor: Option<Vec<f32>> = look.anchored.then(|| {
                     let (px, py) = solution.frames[grid].globe.to_pixel(u, v);
                     let img = captures[grid].image;
-                    (0..nc).map(|c| catmull_rom(&img.channels()[c], img.width(), img.height(), px, py)).collect()
-                };
+                    (0..nc).map(|c| catmull_rom(&img.channels()[c], img.width(), img.height(), px, py) * gains[grid][c.min(2)]).collect()
+                });
                 for c in 0..nc {
                     let (mut sw, mut sv) = (0.0f32, 0.0f32);
-                    for ((cap, prep), fit) in captures.iter().zip(prepared).zip(&solution.frames) {
+                    for (k, ((cap, prep), fit)) in captures.iter().zip(prepared).zip(&solution.frames).enumerate() {
                         if fit.weight <= 0.0 {
                             continue;
                         }
                         let (px, py) = fit.globe.to_pixel(u, v);
                         let img = cap.image;
-                        let val = catmull_rom(&img.channels()[c.min(img.channels().len() - 1)], img.width(), img.height(), px, py);
+                        let val = catmull_rom(&img.channels()[c.min(img.channels().len() - 1)], img.width(), img.height(), px, py) * gains[k][c.min(2)];
                         // Values far from the grid frame's (a moon that moved) count less and
                         // less: a smooth weight, so no contour lines where a hard cut would
                         // switch between frames.
-                        let d = (val - anchor[c]) / (3.0 * prep.noise + 0.05 * anchor[c].abs());
-                        let wt = fit.weight * (-0.5 * d * d).exp();
+                        let wt = match &anchor {
+                            Some(a) => {
+                                let d = (val - a[c]) / (3.0 * prep.noise + 0.05 * a[c].abs());
+                                fit.weight * (-0.5 * d * d).exp()
+                            }
+                            None => fit.weight,
+                        };
                         sw += wt;
                         sv += wt * val;
                     }
-                    rigid[c] = if sw > 1e-6 { sv / sw } else { anchor[c] };
+                    rigid[c] = match &anchor {
+                        Some(a) if sw <= 1e-6 => a[c],
+                        _ => sv / sw.max(1e-12),
+                    };
                 }
             }
             let t = if have_globe { on_globe } else { 0.0 };
@@ -1247,10 +1303,7 @@ pub fn planet_map(captures: &[Capture], prepared: &[Prepared], solution: &Soluti
     let coverage: Vec<f32> = data.iter().skip(nc).step_by(nc + 1).copied().collect();
     let zonal = globe::zonal_means(&channels, &coverage, width, height);
     let shading = Shading::mean(&prepared.iter().zip(&solution.frames).map(|(p, f)| (&p.shading, f.weight)).collect::<Vec<_>>())?;
-    let central_longitude = match solution.moment {
-        Some(m) if params.equator_period_hours.is_some() => Some(crate::moons::jupiter_central_meridian(&m).1),
-        _ => None,
-    };
+    let central_longitude = solution.moment.and_then(|m| crate::ephemeris::central_meridian(solution.body, map_system(solution.body), &m));
     Some(PlanetMap {
         width,
         height,
@@ -1265,6 +1318,14 @@ pub fn planet_map(captures: &[Capture], prepared: &[Prepared], solution: &Soluti
         moment: solution.moment,
         mirrored: params.mirrored,
     })
+}
+
+/// Il sistema di longitudini delle mappe: Giove II, Saturno III, Marte il suo.
+pub fn map_system(body: Body) -> crate::ephemeris::System {
+    match body {
+        Body::Jupiter => crate::ephemeris::System::II,
+        _ => crate::ephemeris::System::III,
+    }
 }
 
 /// Tutto in una volta: prepara, risolve, somma a piena risoluzione.
