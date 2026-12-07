@@ -98,6 +98,8 @@ Open several overlapping panels together: they are aligned, brought to the same 
 - **Animation**: smooth GIF and MP4 from a few captures, with interpolation between frames.
 - **Mosaics** of the Moon and the Sun.
 - **Process a batch**: a whole folder in the background, with progress and a Stop button.
+- **Which stack is the best?**: several stacks of one evening ranked by sharpness (fine detail above the noise, whatever the brightness; for Jupiter, Saturn and Mars the derotation's own measure), with a 0–1 score, a thumbnail and the time. A click opens the one chosen. Stacks with the planet at another size are left out of the comparison.
+- **Copy and paste settings** (⌘⇧C / ⌘⇧V, Edit menu): the modules with their adjustments and the automatic masks go across; crop, rotation, drawn masks and brush strokes stay with the original image, and the shift between the channels is measured again. **Apply to…** processes other files with these settings and saves them in a folder.
 
 **It knows the sky**
 - **Subject recognition** from the file name, the capture log or the pixels. If it gets it wrong, pick the right one and the settings follow.

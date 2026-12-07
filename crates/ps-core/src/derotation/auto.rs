@@ -167,11 +167,10 @@ fn ring_any(proj: &Projection, flipped: &Projection, u: f64, v: f64) -> bool {
     inside(proj.ring_radius(u, v)) || inside(flipped.ring_radius(u, v))
 }
 
-fn finish(img: &Image, lum: &[f32], globe: Globe, limb: Option<globe::LimbFit>, body: Body, proj: &Projection, shading: Shading) -> Prepared {
+/// The detail of the capture: each pixel divided by the light at its place on the globe,
+/// averaged over the channels (the brightness of the capture no longer counts).
+fn detail_luminance(img: &Image, globe: &Globe, proj: &Projection, shading: &Shading) -> Vec<f32> {
     let (w, h) = (img.width(), img.height());
-    let flipped = Projection::new(-proj.tilt_deg(), proj.k);
-    let rings = body == Body::Saturn;
-    let skip = |u: f64, v: f64| rings && ring_any(proj, &flipped, u, v);
     let detail: Vec<Vec<f32>> = img
         .channels()
         .par_iter()
@@ -186,6 +185,31 @@ fn finish(img: &Image, lum: &[f32], globe: Globe, limb: Option<globe::LimbFit>, 
                 .collect()
         })
         .collect();
+    (0..w * h).map(|i| detail.iter().map(|d| d[i]).sum::<f32>() / detail.len() as f32).collect()
+}
+
+/// Quanto è nitida una ripresa di Giove, Saturno o Marte: la stessa misura che pesa le riprese
+/// nella derotazione ([`Prepared::sharpness`]), dettaglio fine sopra il rumore con la luce
+/// tolta. Confrontabile fra riprese della stessa sera, anche a esposizioni diverse. `None` per
+/// gli altri soggetti o se il disco non si trova. `when` dà l'inclinazione (gli anelli).
+/// Con la misura, il raggio del globo in pixel (riprese a scale diverse non si confrontano).
+pub fn sharpness(img: &Image, body: Body, when: Option<Moment>) -> Option<(f32, f32)> {
+    period(body)?;
+    let tilt = when.filter(Moment::valid).map_or(0.0, |t| super::tilt(body, &t));
+    let proj = Projection::new(tilt, oblateness(body));
+    let lum = globe::luminance(img);
+    let (globe, _) = locate_globe(img, &lum, None, body, &proj)?;
+    let shading = shading_of(img, &globe, body, &proj, None);
+    let dlum = detail_luminance(img, &globe, &proj, &shading);
+    Some((detail_quality(&dlum, &lum, &shading, &globe, &proj, img.width(), img.height(), body == Body::Saturn), globe.radius))
+}
+
+fn finish(img: &Image, lum: &[f32], globe: Globe, limb: Option<globe::LimbFit>, body: Body, proj: &Projection, shading: Shading) -> Prepared {
+    let (w, h) = (img.width(), img.height());
+    let flipped = Projection::new(-proj.tilt_deg(), proj.k);
+    let rings = body == Body::Saturn;
+    let skip = |u: f64, v: f64| rings && ring_any(proj, &flipped, u, v);
+    let dlum = detail_luminance(img, &globe, proj, &shading);
     // The disk (where the detail is compared) and the rest (Saturn's rings).
     let disk: Vec<f32> = (0..w * h)
         .map(|i| {
@@ -193,7 +217,6 @@ fn finish(img: &Image, lum: &[f32], globe: Globe, limb: Option<globe::LimbFit>, 
             if proj.rho(u, v) < 0.97 && !skip(u, v) { 1.0 } else { 0.0 }
         })
         .collect();
-    let dlum: Vec<f32> = (0..w * h).map(|i| detail.iter().map(|d| d[i]).sum::<f32>() / detail.len() as f32).collect();
     let r = globe.radius;
     // On the disk the detail (which turns); around it the image itself: the limb's edge and
     // Saturn's rings, which don't turn and pin the centre and the field rotation.
