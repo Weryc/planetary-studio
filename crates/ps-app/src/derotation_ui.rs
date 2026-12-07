@@ -934,7 +934,7 @@ impl DerotationEditor {
                 }
             }
         }
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
             ui.label(RichText::new(tr!("Verso di rotazione", "Turning direction")).size(theme::size::SMALL));
             let (auto_label, normal, mirrored) = (tr!("Automatico", "Automatic"), tr!("Normale", "Normal"), tr!("Specchiato", "Mirrored"));
             let options = [(None, None, auto_label.as_str()), (Some(false), None, normal.as_str()), (Some(true), None, mirrored.as_str())];
@@ -1051,7 +1051,12 @@ impl DerotationEditor {
 
     fn canvas(&mut self, ui: &mut egui::Ui) -> Option<DerotationOutcome> {
         let mut outcome = None;
-        ui.horizontal(|ui| {
+        // Keep the toolbar and the canvas inside the space the central panel was given:
+        // a wide toolbar row would otherwise grow the panel over the side column.
+        let width = ui.available_width();
+        ui.set_max_width(width);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(width);
             let (a, b, c) = (tr!("Ripresa", "Capture"), tr!("Risultato", "Result"), tr!("Mappa", "Map"));
             let options = [(View::Capture, Some(ICON_IMAGE), a.as_str()), (View::Result, Some(ICON_AUTORENEW), b.as_str()), (View::Map, Some(ICON_PUBLIC), c.as_str())];
             crate::widgets::segmented(ui, &mut self.view, &options);
@@ -1071,7 +1076,7 @@ impl DerotationEditor {
         if self.view == View::Map {
             self.ensure_sheet(ui.ctx());
         }
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ui.available_height()), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 8.0, theme::BG);
         let placeholder = |text: String| painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), TEXT_WEAK);

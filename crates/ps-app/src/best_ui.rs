@@ -234,7 +234,9 @@ impl BestEditor {
             }
             ui.add_space(theme::space::XS);
             ui.label(caps(tl("DAL PIÙ NITIDO")));
-            egui::ScrollArea::vertical().id_salt("best-stacks").auto_shrink([false, true]).show(ui, |ui| {
+            // Many stacks scroll inside the window: it must stay on screen with its note below.
+            let max_list = (ctx.content_rect().height() - 300.0).max(180.0);
+            egui::ScrollArea::vertical().id_salt("best-stacks").auto_shrink([false, true]).max_height(max_list).show(ui, |ui| {
                 let mut place = 0;
                 for &i in &order {
                     let row = &self.rows[i];

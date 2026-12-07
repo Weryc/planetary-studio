@@ -166,6 +166,8 @@ pub struct AnimationEditor {
     body: Option<Body>,
     interpolation: Interpolation,
     auto_mirror: bool,
+    /// Height of the save buttons under the settings, measured on the last frame.
+    actions_height: f32,
     mirrored: bool,
     seconds: f32,
     fps: f32,
@@ -210,6 +212,7 @@ impl Default for AnimationEditor {
             body: None,
             interpolation: Interpolation::Auto,
             auto_mirror: true,
+            actions_height: 80.0,
             mirrored: false,
             seconds: 6.0,
             fps: 50.0,
@@ -525,7 +528,16 @@ impl AnimationEditor {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
-                    egui::ScrollArea::vertical().id_salt("animation-side").show(ui, |ui| self.side(ui, ctx));
+                    // The settings scroll; the save buttons stay in view below them.
+                    let room = (ui.available_height() - self.actions_height).max(120.0);
+                    egui::ScrollArea::vertical().id_salt("animation-side").max_height(room).show(ui, |ui| self.side(ui));
+                    let top = ui.cursor().top();
+                    self.actions(ui, ctx);
+                    let height = ui.min_rect().bottom() - top;
+                    if (height - self.actions_height).abs() > 0.5 {
+                        self.actions_height = height;
+                        ctx.request_repaint();
+                    }
                 });
                 ui.vertical(|ui| self.canvas(ui, ctx));
             });
@@ -536,7 +548,7 @@ impl AnimationEditor {
         }
     }
 
-    fn side(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn side(&mut self, ui: &mut egui::Ui) {
         if self.spin_mode {
             self.spin_side(ui);
         } else {
@@ -558,8 +570,10 @@ impl AnimationEditor {
             toggle_row(ui, &mut self.brightness, tr!("Uniforma la luminosità", "Even out the brightness")).on_hover_text(tr!("Porta il disco di ogni ripresa allo stesso livello", "Brings each shot's disk to the same level"));
         }
         toggle_row(ui, &mut self.label, tr!("Data e ora in sovrimpressione", "Date and time overlay")).on_hover_text(tr!("Scrive l'ora (UT) del fotogramma in basso a sinistra", "Writes the frame's time (UT) at the bottom left"));
+    }
 
-        ui.add_space(theme::space::L);
+    fn actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(theme::space::M);
         let ready = self.preview.is_some() && self.exporting.is_none();
         let gif = primary_button(Some(ICON_GIF), &tr!("Salva GIF…", "Save GIF…")).min_size(Vec2::new(ui.available_width(), 32.0));
         if ui.add_enabled(ready, gif).on_hover_text(tr!("Animazione ciclica fino a 50 fotogrammi al secondo", "A looping animation of up to 50 frames a second")).clicked() {
@@ -631,10 +645,18 @@ impl AnimationEditor {
             },
         );
         if matches!(self.interpolation, Interpolation::Auto | Interpolation::Globe) {
-            toggle_row(ui, &mut self.auto_mirror, tr!("Verso di rotazione automatico", "Automatic rotation direction")).on_hover_text(tr!("Dalle ore e dalle immagini; altrimenti scegli se l'immagine è specchiata", "From the times and the images; otherwise choose whether the image is mirrored"));
-            ui.add_enabled_ui(!self.auto_mirror, |ui| {
-                toggle_row(ui, &mut self.mirrored, tr!("Immagine specchiata", "Mirrored image"));
-            });
+            // Same choice, same words as in the derotation window.
+            ui.label(RichText::new(tr!("Verso di rotazione", "Turning direction")).size(theme::size::SMALL));
+            let mut choice = if self.auto_mirror { None } else { Some(self.mirrored) };
+            let (auto_label, normal, mirrored) = (tr!("Automatico", "Automatic"), tr!("Normale", "Normal"), tr!("Specchiato", "Mirrored"));
+            let options = [(None, None, auto_label.as_str()), (Some(false), None, normal.as_str()), (Some(true), None, mirrored.as_str())];
+            if crate::widgets::segmented(ui, &mut choice, &options) {
+                self.auto_mirror = choice.is_none();
+                if let Some(m) = choice {
+                    self.mirrored = m;
+                }
+            }
+            ui.label(RichText::new(tr!("Con un diagonale o un riflettore l'immagine può essere specchiata: i dettagli girano da destra a sinistra. Automatico: dalle ore e dalle immagini.", "With a diagonal or a reflector the image may be mirrored: the details turn right to left. Automatic: from the times and the images.")).small().color(TEXT_WEAK));
         }
     }
 
