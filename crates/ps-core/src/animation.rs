@@ -24,6 +24,7 @@ use crate::derotation::auto::{self, Capture, Look, View};
 use crate::derotation::{Globe, catmull_rom, rotation_period};
 use crate::globe::{GlobeView, PlanetMap, Projection, Shading, Unseen};
 use crate::image::{Image, bilinear_clamped};
+use crate::tr;
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -147,6 +148,8 @@ pub struct Motion {
     /// riferimento (Globo) o 0, 1, 2… (gli altri).
     timeline: Vec<f64>,
     mode: Interpolation,
+    /// Notes on the shots left out.
+    left_out: Vec<String>,
     kind: Kind,
 }
 
@@ -203,17 +206,32 @@ impl Motion {
         }
         let mode = if opts.interpolation == Interpolation::Fade { Interpolation::Fade } else { Interpolation::Flow };
         let registered = Motion::register(&shots);
-        Ok(Motion { order: (0..shots.len()).collect(), timeline: (0..shots.len()).map(|i| i as f64).collect(), shots, mode, kind: Kind::Registered(registered) })
+        Ok(Motion { order: (0..shots.len()).collect(), timeline: (0..shots.len()).map(|i| i as f64).collect(), shots, mode, left_out: Vec::new(), kind: Kind::Registered(registered) })
     }
 
-    /// The globe mode, when the derotation finds every disk and every shot's turn.
+    /// The globe mode, when the derotation finds the disks and every shot's turn. A shot whose
+    /// disk can't be fitted is left out (with a note), as long as two remain.
     fn globe(shots: &[Shot], body: Body, opts: &Options) -> Option<Motion> {
-        let captures: Vec<Capture> = shots.iter().map(|s| Capture { image: &s.image, time: s.time, globe: None }).collect();
         let mut settings = auto::Settings::new(body);
         settings.mirrored = opts.mirrored;
         settings.weigh_sharpness = false;
-        let prepared = auto::prepare_all(&captures, &settings, &|_| {}).ok()?;
+        let mut shots: Vec<Shot> = shots.to_vec();
+        let mut left_out = Vec::new();
+        let prepared = loop {
+            let captures: Vec<Capture> = shots.iter().map(|s| Capture { image: &s.image, time: s.time, globe: None }).collect();
+            match auto::prepare_all(&captures, &settings, &|_| {}) {
+                Ok(p) => break p,
+                Err(auto::Error::NoDisk(i)) if shots.len() > 2 => {
+                    let when = shots[i].time.map_or_else(|| tr!("senza ora", "without a time"), |t| format!("{:02}:{:02}:{:02} UT", t.hour, t.minute, t.second.floor() as u32));
+                    left_out.push(tr!("Una ripresa ({when}) è lasciata fuori: il disco del pianeta non si trova.", "One shot ({when}) is left out: the planet's disk was not found."));
+                    shots.remove(i);
+                }
+                Err(_) => return None,
+            }
+        };
+        let captures: Vec<Capture> = shots.iter().map(|s| Capture { image: &s.image, time: s.time, globe: None }).collect();
         let solution = auto::solve(&captures, &prepared, &settings).ok()?;
+        drop(captures);
         let used: Vec<usize> = (0..shots.len()).filter(|&i| solution.frames[i].weight > 0.0).collect();
         // A turn neither from the times nor from the images: the globe can't be turned.
         if used.len() < 2 || used.iter().any(|&i| solution.frames[i].source == auto::TurnSource::None) {
@@ -230,7 +248,7 @@ impl Motion {
         let light = Shading::mean(&used.iter().map(|&i| (&prepared[i].shading, 1.0f32)).collect::<Vec<_>>())?;
         let fallback = if body == Body::Saturn { 2.3 } else { 1.0 };
         let ratio = median(shots.iter().filter_map(|s| s.globe.map(|g| s.extent / g.radius.max(1.0))).collect(), fallback).max(1.0);
-        Some(Motion { shots: shots.to_vec(), order, timeline, mode: Interpolation::Globe, kind: Kind::Globe(Box::new(GlobeFit { prepared, solution, light, ratio })) })
+        Some(Motion { shots, order, timeline, mode: Interpolation::Globe, left_out, kind: Kind::Globe(Box::new(GlobeFit { prepared, solution, light, ratio })) })
     }
 
     /// Flow and fade: the shots registered on their disks (common radius and direction, the
@@ -287,10 +305,11 @@ impl Motion {
 
     /// Le osservazioni della derotazione (ore corrette, verso…), nella lingua corrente.
     pub fn notes(&self) -> Vec<String> {
-        match &self.kind {
-            Kind::Globe(g) => g.solution.notes.clone(),
-            Kind::Registered(_) => Vec::new(),
+        let mut notes = self.left_out.clone();
+        if let Kind::Globe(g) = &self.kind {
+            notes.extend(g.solution.notes.iter().cloned());
         }
+        notes
     }
 
     /// Le riprese usate, in ordine di tempo.
@@ -535,6 +554,9 @@ pub enum Sweep {
     Covered,
 }
 
+/// Di quanto il giro "parte vista" resta dentro le longitudini viste, gradi per lato.
+const COVERED_MARGIN: f64 = 30.0;
+
 /// Il globo che ruota, disegnato dalla mappa della derotazione: la superficie gira, la luce
 /// (bordo, fase) resta; il cielo, le lune e gli anelli di Saturno davanti al globo vengono
 /// dalla somma derotata e restano fermi. Le longitudini che nessuna ripresa ha visto sfumano
@@ -571,8 +593,11 @@ impl Spin {
             Sweep::Full => ((0.0, 360.0), true),
             Sweep::Half => ((-90.0, 90.0), false),
             Sweep::Covered => {
-                // The central meridian shows the map's α = −turn.
+                // The central meridian shows the map's α = −turn; 30° short of the ends, so that
+                // little of the unseen side comes onto the disk.
                 let (lo, hi) = Spin::covered(&map);
+                let (lo, hi) = (lo + COVERED_MARGIN, hi - COVERED_MARGIN);
+                let (lo, hi) = if hi - lo < 30.0 { ((lo + hi) / 2.0 - 15.0, (lo + hi) / 2.0 + 15.0) } else { (lo, hi) };
                 ((-hi, -lo), false)
             }
         };
@@ -1012,6 +1037,6 @@ mod tests {
         let later = full.moment(10).unwrap();
         assert!((later.julian() - solution.moment.unwrap().julian()) * 24.0 - map.period_hours / 2.0 < 1e-6);
         let covered = Spin::new(map, &sum, grid, Body::Jupiter, &Options { ping_pong: true, ..opts }, Sweep::Covered);
-        assert!((covered.turn(0) + hi).abs() < 1e-9 && (covered.turn(covered.frames() / 2) + lo).abs() < 1e-9);
+        assert!((covered.turn(0) + hi - COVERED_MARGIN).abs() < 1e-9 && (covered.turn(covered.frames() / 2) + lo + COVERED_MARGIN).abs() < 1e-9);
     }
 }

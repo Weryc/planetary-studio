@@ -707,9 +707,9 @@ impl PlanetMap {
         let turn_rad = view.turn_deg.to_radians();
         let nc = self.channels.len();
         // Where the map is trusted fully: a sliver at the edge of what was seen, or (faded) the
-        // part seen well, about 60° from the captures' central meridians.
+        // part seen well, about 50° from the captures' central meridians.
         let full = match view.unseen {
-            Unseen::Faded => 0.25 * self.coverage.iter().copied().fold(0.0f32, f32::max).max(1e-6),
+            Unseen::Faded => 0.4 * self.coverage.iter().copied().fold(0.0f32, f32::max).max(1e-6),
             _ => 0.05,
         };
         let mut out = vec![view.background; w * h * nc];
@@ -735,7 +735,7 @@ impl PlanetMap {
                     let fill = match view.unseen {
                         Unseen::Background => 0.0,
                         Unseen::Zonal => self.zonal[c][row_index],
-                        Unseen::Faded => 0.45 * self.zonal[c][row_index],
+                        Unseen::Faded => 0.55 * self.zonal[c][row_index],
                     };
                     let mut x = t * value + (1.0 - t) * fill;
                     x *= if view.lit { self.shading.at(c, mu, u, v) } else { self.shading.level(c) };
