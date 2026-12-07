@@ -2,22 +2,28 @@
 //! just inside a planet's limb, in the sky around it, beside a crater's rim or shadow on the
 //! Moon — and that sharpening makes plain.
 //!
-//! The user paints over the ring with the brush, and the painted area is exactly what is
-//! corrected: under it every dark valley narrower than the band is filled. Nothing is searched
-//! for or added outside it (telling the ring from belts, spots and the limb's own curve proved
-//! unreliable).
+//! The user paints over the ring with the brush, and the painted area is what is corrected:
+//! nothing is searched for or added outside it (telling the ring from belts, spots and the
+//! limb's own curve by itself proved unreliable).
 //!
-//! Under the area:
-//! - **how wide** the ring is: a morphological *closing* (a max filter, then a min filter of the
-//!   same size) fills every dark valley narrower than its window up to the lower of its two
-//!   sides, and leaves alone what is not a valley: a step edge such as the limb, a broad belt, a
-//!   convex disk. Growing the window, the fill on the ring grows until the whole valley is filled,
-//!   then stops: the smallest window reaching almost the full fill is the ring's width (never
-//!   more than the painted band allows);
-//! - **where** it is: where that fill stands clearly out of the noise, softly;
-//! - **the correction**: the fill, computed on a lightly smoothed copy so the noise's own dips
-//!   are not lifted, is added to the image: the ring rises to its surroundings and the grain
-//!   stays. Each colour channel is filled on its own.
+//! Under the area, at each pixel, looking across the ring (the direction of the edge that made
+//! it):
+//! - the brightest point on each side within the ring's width (the *shoulders*: the bright rind
+//!   on the edge, the disk further in);
+//! - the **bridge**, the straight line between the two shoulders: the ring rises to it, so it
+//!   ends up between its two sides — up towards the disk when the disk is brighter than the rind
+//!   (the limb darkening), never above both (no bright rim); beside a step (the halo in the sky
+//!   by the limb, a shadow by a rim) only up to the darker side;
+//! - only where it is a valley: both shoulders must stand clearly above the pixel (out of the
+//!   noise, and by a fair part of the lift). The sky beside the limb, the foot of an edge, a
+//!   plain slope have a side that doesn't rise, and stay; a band wider than the ring's width has
+//!   no shoulder within reach, and stays;
+//! - the ring's **wall**, brighter than the rind but still under the bridge to the disk, rises to
+//!   the bridge too when the rind is a real peak (the edge falls right after it).
+//!
+//! The bridge is computed on a copy smoothed along the ring, so the noise's own dips are not
+//! lifted and the grain stays. Each colour channel gets its own bridge, where the luminance
+//! says there is a valley.
 //!
 //! [`weight`] is a separate, automatic area along sharp edges: where deconvolution's
 //! anti-ringing holds its estimate within the observed image's range.
@@ -109,21 +115,21 @@ pub struct Ring {
     /// Per channel of the image, how much each pixel is lifted at full strength (≥ 0; zero
     /// away from the ring).
     pub lift: Vec<Vec<f32>>,
-    /// The same on the luminance: what "Mostra gli aloni" shows.
+    /// The same on the luminance: what "Mostra quanto viene schiarito" shows.
     pub map: Vec<f32>,
-    /// Half-width of the closing that fills it (px): about the ring's width.
+    /// How far (px) the shoulders are looked for on each side: about the ring's width.
     pub reach: usize,
 }
 
 /// Smoothing (σ, px) along the band of the copy the ring is filled on: the noise's own dips
 /// are not lifted, and the ring, running along the band, keeps its depth.
 const SMOOTH: f32 = 1.5;
-/// The widest closing tried (half-width, px).
-const MAX_REACH: usize = 16;
+/// The widest ring (px).
+const MAX_REACH: usize = 24;
 
 /// Finds and measures the ring under `area` (the painted coverage, 0‥1, at the image's size)
-/// in `img`. `width` (px, 0 = measured) forces its width. The whole painted area is filled:
-/// the brush says exactly where. `None` when nothing is painted.
+/// in `img`. `width` (px, 0 = from the brush) is the ring's width: how far its shoulders are
+/// looked for. `None` when nothing is painted.
 pub fn find_ring(img: &Image, area: &[f32], width: f32) -> Option<Ring> {
     let (w, h) = (img.width(), img.height());
     if area.len() != w * h {
@@ -150,9 +156,10 @@ pub fn find_ring(img: &Image, area: &[f32], width: f32) -> Option<Ring> {
         return None;
     }
     let band = 2.0 * inside as f32 / outline.max(1) as f32;
-    let max_reach = if width > 0.0 { width.round().max(1.0) as usize } else { (band / 2.0).ceil().clamp(2.0, MAX_REACH as f32) as usize };
-    // Work on the painted part only, with room for the widest closing and the smoothing.
-    let margin = 2 * max_reach + 4;
+    // The ring is about as wide as the stroke painted over it, a little narrower.
+    let reach = if width > 0.0 { width.round() } else { (0.75 * band).round() }.clamp(2.0, MAX_REACH as f32) as usize;
+    // Work on the painted part only, with room for the shoulders and the smoothing.
+    let margin = 2 * reach + 8;
     let (x0, y0) = (bbox.0.saturating_sub(margin), bbox.1.saturating_sub(margin));
     let (x1, y1) = ((bbox.2 + margin).min(w), (bbox.3 + margin).min(h));
     let (cw, ch) = (x1 - x0, y1 - y0);
@@ -161,27 +168,20 @@ pub fn find_ring(img: &Image, area: &[f32], width: f32) -> Option<Ring> {
     let lum = crop(&working_planes(img, ColorMode::Luminance).swap_remove(0));
     let across = across_band(&a, &lum, cw, ch, band);
     let smooth = along_blur(&lum, cw, ch, &across, SMOOTH);
-    // What the closing of each width adds to the ring: its strongest fill under the brush.
-    let painted_px: Vec<usize> = (0..cw * ch).filter(|&i| a[i] >= 0.5).collect();
-    let strongest = |fill: &[f32]| -> f32 {
-        let mut v: Vec<f32> = painted_px.iter().map(|&i| fill[i]).collect();
-        let k = (v.len() * 95 / 100).min(v.len() - 1);
-        *v.select_nth_unstable_by(k, f32::total_cmp).1
+    // The noise left in the smoothed copy: what the smoothing takes away under the brush
+    // (robust spread), reduced as the smoothing reduces it.
+    let noise = {
+        let mut d: Vec<f32> = (0..cw * ch).filter(|&i| a[i] >= 0.5).map(|i| (lum[i] - smooth[i]).abs()).collect();
+        let mid = d.len() / 2;
+        let mad = if d.is_empty() { 0.0 } else { *d.select_nth_unstable_by(mid, f32::total_cmp).1 };
+        (1.4826 * mad * 0.45).max(1e-5)
     };
-    let reach = if width > 0.0 {
-        max_reach
-    } else {
-        let curve: Vec<f32> = (1..=max_reach).map(|r| strongest(&fill(&smooth, cw, ch, &across, r))).collect();
-        let full = curve.iter().copied().fold(0.0f32, f32::max);
-        // The smallest window that fills almost all of it (wider ones reach other structures).
-        curve.iter().position(|&q| q >= 0.95 * full).map_or(max_reach, |k| k + 1)
-    };
-    let lum_fill = fill(&smooth, cw, ch, &across, reach);
-    // Lifted across the ring's whole width, also where it runs a little outside the band.
-    let a = reach_across(&a, cw, ch, &across, reach);
-    // The brush is the area: all of it is filled, nothing searched for.
-    let ring: Vec<f32> = a.clone();
-    let ring = blur(&ring, cw, ch, 0.7);
+    let found = bridge(&smooth, cw, ch, &across, reach, noise);
+    // Each channel lifted by its own bridge, where the luminance says the case holds.
+    let lift_from = |b: &[Bridge]| -> Vec<f32> { b.iter().zip(&found).map(|(c, l)| (c.valley.0 * l.valley.1).max(c.wall.0 * l.wall.1)).collect() };
+    // Lifted across the ring's whole width, also where it runs a little outside the stroke,
+    // with a soft edge along the stroke's ends.
+    let ring = blur(&reach_across(&a, cw, ch, &across, reach / 2 + 1), cw, ch, 0.7);
     // Back to the image's size.
     let place = |part: &[f32]| -> Vec<f32> {
         let mut out = vec![0.0f32; w * h];
@@ -191,14 +191,71 @@ pub fn find_ring(img: &Image, area: &[f32], width: f32) -> Option<Ring> {
         out
     };
     // Smoothed a little along the ring, so it rises evenly.
-    let lift_of = |filled: &[f32]| place(&along_blur(&filled.iter().zip(&ring).map(|(f, r)| f * r).collect::<Vec<_>>(), cw, ch, &across, 1.0));
-    let map = lift_of(&lum_fill);
+    let lift_of = |lift: &[f32]| place(&along_blur(&(0..cw * ch).map(|i| lift[i] * ring[i]).collect::<Vec<_>>(), cw, ch, &across, 1.0));
+    let map = lift_of(&lift_from(&found));
     let lift = if img.channels().len() == 1 {
         vec![map.clone()]
     } else {
-        img.channels().par_iter().map(|c| lift_of(&fill(&along_blur(&crop(c), cw, ch, &across, SMOOTH), cw, ch, &across, reach))).collect()
+        img.channels().par_iter().map(|c| lift_of(&lift_from(&bridge(&along_blur(&crop(c), cw, ch, &across, SMOOTH), cw, ch, &across, reach, noise)))).collect()
     };
     Some(Ring { lift, map, reach })
+}
+
+/// What [`bridge`] finds at a pixel: how much to lift it in each of the two cases, and how much
+/// each case holds (0‥1).
+#[derive(Clone, Copy, Default)]
+struct Bridge {
+    /// A valley: both shoulders stand above the pixel.
+    valley: (f32, f32),
+    /// The ring's wall: the pixel lies under the bridge, its darker shoulder is a peak (the
+    /// rind, with the edge falling right after it) and the other side brighter (the disk).
+    wall: (f32, f32),
+}
+
+/// At each pixel of `plane`, looking `r` px each way along `across`, the brightest point on
+/// each side (the shoulders) and the bridge between them; how much the pixel is to be lifted and
+/// how sure that is (see [`Bridge`]), with `noise` the noise left in `plane`.
+fn bridge(plane: &[f32], w: usize, h: usize, across: &[[f32; 2]], r: usize, noise: f32) -> Vec<Bridge> {
+    let smoothstep = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let [dx, dy] = across[i];
+            let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            let v = plane[i];
+            let side = |sign: f32| -> Vec<f32> { (1..=r).map_while(|t| bilinear(plane, w, h, x + sign * t as f32 * dx, y + sign * t as f32 * dy)).collect() };
+            let (left, right) = (side(-1.0), side(1.0));
+            // The brightest point on a side: (distance, value), and how much the side falls
+            // again beyond it (a peak).
+            let shoulder = |s: &[f32]| -> Option<(f32, f32, f32)> {
+                let k = (0..s.len()).max_by(|&a, &b| s[a].total_cmp(&s[b]))?;
+                let beyond = s[k + 1..].iter().copied().fold(s[k], f32::min);
+                Some(((k + 1) as f32, s[k], s[k] - beyond))
+            };
+            let (Some((tl, vl, drop_l)), Some((tr, vr, drop_r))) = (shoulder(&left), shoulder(&right)) else { return Bridge::default() };
+            let (low, high, low_drop) = if vl <= vr { (vl, vr, drop_l) } else { (vr, vl, drop_r) };
+            let chord = vl + tl / (tl + tr) * (vr - vl);
+            // A valley. Beside a step (the halo in the sky by the limb, a shadow by a crater's
+            // rim) the brighter shoulder stands far above the valley's depth under the darker
+            // one: there the valley rises only to the darker side, or the step's foot would
+            // glow. Elsewhere up to the bridge: higher would leave a bright band where the disk
+            // keeps brightening further in (the limb darkening).
+            let step = (high - low) / (low - v).max(1e-6);
+            let valley_lift = (low + smoothstep((3.0 - step) / 1.5) * (chord - low) - v).max(0.0);
+            let rise = low - v;
+            let valley = if valley_lift > 0.0 { smoothstep((rise - noise) / (2.0 * noise)) * smoothstep((rise / valley_lift - 0.1) / 0.25) } else { 0.0 };
+            // The ring's wall, brighter than the rind but still under the bridge to the disk:
+            // up to the bridge, when the rind is a real peak (the edge falls well after it). The
+            // foot of an edge, the sky beside it, a plain slope have no such peak on their dark
+            // side.
+            let wall_lift = (chord - v).max(0.0);
+            let wall = if wall_lift > 0.0 && high > v { smoothstep((low_drop - 2.0 * noise) / (2.0 * noise)) * smoothstep((low_drop / wall_lift - 1.0) / 1.0) } else { 0.0 };
+            Bridge { valley: (valley_lift, valley), wall: (wall_lift, wall) }
+        })
+        .collect()
 }
 
 /// Gaussian smoothing (σ px) of `plane` along the band (across `across`).
@@ -226,34 +283,6 @@ fn along_blur(plane: &[f32], w: usize, h: usize, across: &[[f32; 2]], sigma: f32
 fn bilinear(plane: &[f32], w: usize, h: usize, x: f32, y: f32) -> Option<f32> {
     let inside = x >= 0.5 && y >= 0.5 && x - 0.5 <= (w - 1) as f32 && y - 0.5 <= (h - 1) as f32;
     inside.then(|| crate::image::bilinear_clamped(plane, w, h, x, y))
-}
-
-/// Least-squares parabola v = a + b·t + c·t² through `points` (t, v): (a, b, c, rms misfit).
-fn parabola(points: &[(f32, f32)]) -> (f32, f32, f32, f32) {
-    let mut m = [[0.0f64; 3]; 3];
-    let mut y = [0.0f64; 3];
-    for &(t, v) in points {
-        let p = [1.0, t as f64, (t * t) as f64];
-        for r in 0..3 {
-            for c in 0..3 {
-                m[r][c] += p[r] * p[c];
-            }
-            y[r] += p[r] * v as f64;
-        }
-    }
-    let det = |m: &[[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    let d = det(&m);
-    if d.abs() < 1e-12 {
-        return (0.0, 0.0, 0.0, f32::MAX);
-    }
-    let solve = |k: usize| {
-        let mut mk = m;
-        (0..3).for_each(|r| mk[r][k] = y[r]);
-        (det(&mk) / d) as f32
-    };
-    let (a, b, c) = (solve(0), solve(1), solve(2));
-    let misfit = (points.iter().map(|&(t, v)| (v - (a + b * t + c * t * t)).powi(2)).sum::<f32>() / points.len() as f32).sqrt();
-    (a, b, c, misfit)
 }
 
 /// The strongest value of `plane` within `reach` px across the band.
@@ -305,86 +334,6 @@ fn across_band(area: &[f32], image: &[f32], w: usize, h: usize, band: f32) -> Ve
             let (xx, yy, xy) = (ixx[i] * ni + axx[i] * na, iyy[i] * ni + ayy[i] * na, ixy[i] * ni + axy[i] * na);
             let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
             [angle.cos(), angle.sin()]
-        })
-        .collect()
-}
-
-/// How much a dark valley running along the band, about `r` px wide on either side, sits below
-/// its surroundings at each pixel of `plane` (≥ 0), looking only along `across`. A belt crossing
-/// the band is not a valley along this direction.
-///
-/// Two estimates of what lies under the valley:
-/// - the lower of its two sides (a closing): always safe — a step edge such as the limb, a
-///   shadow's border, a convex disk are not raised — but on a slope (the limb darkening) it fills
-///   only up to the lower side;
-/// - a parabola through the surroundings on both sides (from `r` to `2r` px away): it follows
-///   a slope and its bend (the limb darkening, the fading tail of an edge, which is then not
-///   mistaken for a valley), and is trusted only where the two sides continue one another
-///   (beside a step edge they do not, and it would raise the edge's foot).
-fn fill(plane: &[f32], w: usize, h: usize, across: &[[f32; 2]], r: usize) -> Vec<f32> {
-    let offset = |i: usize, t: f32| -> Option<usize> {
-        let [dx, dy] = across[i];
-        let (sx, sy) = (((i % w) as f32 + t * dx).round(), ((i / w) as f32 + t * dy).round());
-        (sx >= 0.0 && sy >= 0.0 && sx < w as f32 && sy < h as f32).then(|| sy as usize * w + sx as usize)
-    };
-    let extreme = |src: &[f32], i: usize, pick: fn(f32, f32) -> f32, start: f32| -> f32 { (-(r as i32)..=r as i32).filter_map(|t| offset(i, t as f32)).fold(start, |acc, j| pick(acc, src[j])) };
-    let dilated: Vec<f32> = (0..w * h).into_par_iter().map(|i| extreme(plane, i, f32::max, f32::MIN)).collect();
-    let closing: Vec<f32> = (0..w * h).into_par_iter().map(|i| (extreme(&dilated, i, f32::min, f32::MAX) - plane[i]).max(0.0)).collect();
-    // At each pixel taken as the valley's centre: the parabola through the surroundings (value
-    // here, slope and bend along `across`) and how much to trust it (0‥1) times the dip under it.
-    let far = 2 * r as i32;
-    let lines: Vec<(f32, f32, f32, f32)> = (0..w * h)
-        .into_par_iter()
-        .map(|i| {
-            let points: Vec<(f32, f32)> = (-far..=far).filter(|t| t.unsigned_abs() as usize >= r).filter_map(|t| offset(i, t as f32).map(|j| (t as f32, plane[j]))).collect();
-            if points.iter().filter(|p| p.0 < 0.0).count() < 2 || points.iter().filter(|p| p.0 > 0.0).count() < 2 {
-                return (0.0, 0.0, 0.0, 0.0);
-            }
-            let fit = |pts: &[(f32, f32)]| -> (f32, f32, f32) {
-                let n = pts.len() as f32;
-                let (mt, mv) = pts.iter().fold((0.0, 0.0), |(a, b), p| (a + p.0 / n, b + p.1 / n));
-                let (stt, stv) = pts.iter().fold((0.0, 0.0), |(a, b), p| (a + (p.0 - mt).powi(2), b + (p.0 - mt) * (p.1 - mv)));
-                let slope = stv / stt.max(1e-6);
-                let here = mv - slope * mt;
-                let misfit = (pts.iter().map(|p| (p.1 - (here + slope * p.0)).powi(2)).sum::<f32>() / n).sqrt();
-                (here, slope, misfit)
-            };
-            let (here, slope, curve, misfit) = parabola(&points);
-            let split = points.iter().position(|p| p.0 > 0.0).unwrap_or(points.len());
-            let ((_, left, left_misfit), (_, right, right_misfit)) = (fit(&points[..split]), fit(&points[split..]));
-            // The surroundings must continue one another: on both sides the same slope (a ring on
-            // the limb darkening), or both flat. Beside a step edge hidden under the valley they
-            // do not (the planet's side falls, the sky's is flat), and the line would raise it.
-            let noise = 2.0 * left_misfit.max(right_misfit) / r as f32;
-            let (gentle, steep) = (left.abs().min(right.abs()), left.abs().max(right.abs()));
-            let agree = if steep < noise {
-                ((2.0 * noise - slope.abs()) / noise).clamp(0.0, 1.0)
-            } else if left * right > 0.0 {
-                ((gentle / steep - 0.15) / 0.2).clamp(0.0, 1.0) * ((1.5 * steep + noise - slope.abs()) / noise).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let step = 1.0 - agree;
-            let dip = here - plane[i];
-            let t = ((dip / misfit.max(1e-6) - 2.0) / 2.0).clamp(0.0, 1.0) * (1.0 - step);
-            (here, slope, curve, t * t * (3.0 - 2.0 * t) * dip.max(0.0))
-        })
-        .collect();
-    (0..w * h)
-        .into_par_iter()
-        .map(|i| {
-            let v = plane[i];
-            // The best-centred trusted parabola nearby, carried to this pixel.
-            let best = (-(r as i32)..=r as i32).filter_map(|t| offset(i, t as f32).map(|j| (t as f32, j))).max_by(|a, b| lines[a.1].3.total_cmp(&lines[b.1].3));
-            let line = best.filter(|&(_, j)| lines[j].3 > 0.0).map_or(0.0, |(t, j)| {
-                let (here, slope, curve, score) = lines[j];
-                let dip = here - plane[j];
-                // This pixel lies -t·cos(angle between the two directions) from it along its own.
-                let along = -t * (across[i][0] * across[j][0] + across[i][1] * across[j][1]);
-                // Never above the brightest of its surroundings.
-                (score / dip.max(1e-6)) * ((here + slope * along + curve * along * along).min(dilated[i]) - v)
-            });
-            closing[i].max(line)
         })
         .collect()
 }
@@ -644,6 +593,102 @@ mod tests {
             }
         }
         (lo, hi)
+    }
+
+    /// A sharpened disk like Mars after strong sharpening: limb darkening (the disk brighter
+    /// further in), the bright rind on the edge, the dark ring just inside it, the dark halo in
+    /// the sky. Size, centre and radius.
+    fn sharpened_disk() -> (Image, usize, f32, f32) {
+        let (n, c, r0) = (160usize, 80.0f32, 60.0f32);
+        let plane: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) as f32 + 0.5 - c, (i / n) as f32 + 0.5 - c);
+                let r = (x * x + y * y).sqrt();
+                if r < r0 { 0.8 * (0.4 + 0.6 * (1.0 - (r / r0).powi(2)).sqrt()) } else { 0.02 }
+            })
+            .collect();
+        let soft = blur(&plane, n, n, 1.0);
+        let wide = blur(&soft, n, n, 2.0);
+        let sharp = soft.iter().zip(&wide).map(|(s, w)| s + 2.5 * (s - w)).collect();
+        (Image::new(n, n, vec![sharp], 16), n, c, r0)
+    }
+
+    /// Mean of `plane` over the pixels between `from` and `to` px inside the limb.
+    fn ring_mean(plane: &[f32], n: usize, c: f32, r0: f32, from: f32, to: f32) -> f32 {
+        let (mut sum, mut count) = (0.0f32, 0.0f32);
+        for (i, v) in plane.iter().enumerate() {
+            let (x, y) = ((i % n) as f32 + 0.5 - c, (i / n) as f32 + 0.5 - c);
+            let depth = r0 - (x * x + y * y).sqrt();
+            if depth >= from && depth < to {
+                (sum, count) = (sum + v, count + 1.0);
+            }
+        }
+        sum / count.max(1.0)
+    }
+
+    /// A stroke all around the disk, `depth` px inside its limb.
+    fn circle_stroke(c: f32, r0: f32, depth: f32, radius: f32) -> Stroke {
+        let points = (0..=180).map(|k| (k as f32 * 2.0).to_radians()).map(|a| [c + (r0 - depth) * a.cos(), c + (r0 - depth) * a.sin()]).collect();
+        Stroke { points, radius, hardness: 0.5, erase: false }
+    }
+
+    #[test]
+    fn painted_ring_under_the_limb_is_lifted_to_the_disk() {
+        let (img, n, c, r0) = sharpened_disk();
+        let p = DeringParams { strokes: vec![circle_stroke(c, r0, 4.0, 4.0)], ..Default::default() };
+        let area = area(&p, &img);
+        let fixed = dering(&img, &p, &area, None);
+        let (before, after) = (&img.channels()[0], &fixed.channels()[0]);
+        // The dark ring: the darkest half-pixel ring 2–7 px under the limb, against the disk
+        // just inside it.
+        let low = |plane: &[f32]| (0..10).map(|k| 2.0 + 0.5 * k as f32).map(|d| ring_mean(plane, n, c, r0, d, d + 0.5)).fold(f32::MAX, f32::min);
+        let disk = ring_mean(before, n, c, r0, 8.0, 10.0);
+        let (ring_before, ring_after) = (disk - low(before), disk - low(after));
+        assert!(ring_before > 0.03, "the synthetic ring is there: {ring_before}");
+        assert!(ring_after < 0.3 * ring_before, "ring left: {ring_after:.4} of {ring_before:.4}");
+        // No bright rim: nothing under the stroke above the disk beside it.
+        let top = (0..14).map(|k| 1.0 + 0.5 * k as f32).map(|d| ring_mean(after, n, c, r0, d, d + 0.5)).fold(f32::MIN, f32::max);
+        assert!(top < disk + 0.01, "bright rim: {top:.4} over a disk of {disk:.4}");
+        // The sky and the disk further in are not touched.
+        // The sky: its dark halo may rise to the sky's level, never above it.
+        let sky = ring_mean(before, n, c, r0, -14.0, -10.0);
+        let glow = (0..18).map(|k| -10.0 + 0.5 * k as f32).map(|d| ring_mean(after, n, c, r0, d, d + 0.5)).fold(f32::MIN, f32::max);
+        assert!(glow < sky + 0.005, "sky raised to {glow:.4} (sky at {sky:.4})");
+        let inner = (ring_mean(after, n, c, r0, 14.0, 30.0) - ring_mean(before, n, c, r0, 14.0, 30.0)).abs();
+        assert!(inner < 0.002, "disk inside moved by {inner:.4}");
+        // The limb stays where it is: the edge at half the disk's brightness doesn't move out.
+        let half = |plane: &[f32]| (0..40).map(|k| -3.0 + 0.1 * k as f32).find(|&d| ring_mean(plane, n, c, r0, d, d + 0.1) > 0.5 * disk).unwrap_or(f32::NAN);
+        assert!((half(after) - half(before)).abs() < 0.25, "limb moved: {} → {}", half(before), half(after));
+    }
+
+    #[test]
+    fn a_wide_band_under_the_stroke_stays() {
+        // A flat field with a dark band 24 px wide, painted along its middle with a stroke 8 px wide.
+        let (w, h) = (120usize, 80usize);
+        let plane: Vec<f32> = (0..w * h).map(|i| if ((i % w) as f32 - 60.0).abs() < 12.0 { 0.3 } else { 0.6 }).collect();
+        let img = Image::new(w, h, vec![blur(&plane, w, h, 1.5)], 16);
+        let stroke = Stroke { points: (0..=40).map(|k| [60.0, 20.0 + k as f32]).collect(), radius: 4.0, hardness: 0.5, erase: false };
+        let p = DeringParams { strokes: vec![stroke], ..Default::default() };
+        let fixed = dering(&img, &p, &area(&p, &img), None);
+        let moved = (0..w * h).map(|i| (fixed.channels()[0][i] - img.channels()[0][i]).abs()).fold(0.0f32, f32::max);
+        assert!(moved < 0.02, "the band was lifted by {moved:.3}");
+    }
+
+    #[test]
+    fn a_stroke_over_the_sky_and_a_plain_limb_changes_little() {
+        // A disk without sharpening: nothing to lift, even painted over the edge and the sky.
+        let (n, c, r0) = (160usize, 80.0f32, 60.0f32);
+        let plane: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) as f32 + 0.5 - c, (i / n) as f32 + 0.5 - c);
+                if (x * x + y * y).sqrt() < r0 { 0.7 } else { 0.02 }
+            })
+            .collect();
+        let img = Image::new(n, n, vec![blur(&plane, n, n, 1.5)], 16);
+        let p = DeringParams { strokes: vec![circle_stroke(c, r0, 0.0, 6.0)], ..Default::default() };
+        let fixed = dering(&img, &p, &area(&p, &img), None);
+        let moved = (0..n * n).map(|i| (fixed.channels()[0][i] - img.channels()[0][i]).abs()).fold(0.0f32, f32::max);
+        assert!(moved < 0.02, "a plain limb was changed by {moved:.3}");
     }
 
     #[test]
