@@ -1791,26 +1791,11 @@ pub enum LayerTool {
     Brush,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BrushSettings {
-    /// Radius in image pixels.
-    pub radius: f32,
-    pub hardness: f32,
-    pub erase: bool,
-}
-
-impl Default for BrushSettings {
-    fn default() -> Self {
-        Self { radius: 20.0, hardness: 0.5, erase: false }
-    }
-}
-
 /// UI state of the layers card that lives in the app.
 pub struct LayerUi<'a> {
     pub selected: &'a mut Option<u64>,
     pub show_mask: &'a mut bool,
     pub tool: &'a mut LayerTool,
-    pub brush: &'a mut BrushSettings,
     pub collapsed: &'a mut std::collections::HashSet<String>,
     pub kind: ImageKind,
     /// Offer only the regions that make sense for the image.
@@ -2136,10 +2121,11 @@ fn add_mask_menu(ui: &mut Ui, layers: &[Layer], state: &LayerUi, actions: &mut V
     });
 }
 
-/// The selected mask: its name, what it selects, then its adjustments, each following the
-/// whole image or with the mask's own settings; one open at a time.
+/// The selected mask, in two steps: 1 the zone (where), 2 what changes there. Each adjustment
+/// is a chip: a click on one the mask doesn't change yet gives it its own settings and opens
+/// them; the others follow the whole image. One open at a time.
 fn layer_editor(ui: &mut Ui, layer: &mut Layer, state: &mut LayerUi, actions: &mut Vec<PanelAction>, delete: &mut Option<u64>) {
-    let LayerUi { selected, show_mask, tool, brush, collapsed, mono, wavelet_start, smart_start, .. } = state;
+    let LayerUi { selected, show_mask, tool, collapsed, mono, wavelet_start, smart_start, .. } = state;
     let (mono, id) = (*mono, layer.id);
     // Show on the image what the mask covers whenever its editor comes into view.
     let frame_nr = ui.ctx().cumulative_frame_nr();
@@ -2177,44 +2163,48 @@ fn layer_editor(ui: &mut Ui, layer: &mut Layer, state: &mut LayerUi, actions: &m
             ui.add_space(theme::space::S);
         }
 
-        section_heading(ui, tl("ZONA"), layer.mask.shape.label());
+        section_heading(ui, tl("1 · ZONA"), layer.mask.shape.label());
         ui.add_space(theme::space::XS);
-        mask_editor(ui, &mut layer.mask, id, selected, show_mask, tool, brush);
+        mask_editor(ui, &mut layer.mask, id, selected, show_mask, tool);
         ui.add_space(theme::space::M);
         ui.separator();
         ui.add_space(theme::space::S);
 
         let sections = sections(mono);
-        let inserted: Vec<&str> = sections.iter().map(|(k, _)| *k).filter(|k| *own_settings(layer, k)).collect();
-        ui.horizontal(|ui| {
-            section_heading(ui, tl("REGOLAZIONI"), &match inserted.len() {
-                0 if layer.additive => tl("nessuna").to_string(),
-                0 => tl("come l'immagine").to_string(),
-                n => tr!("{n} inserit{}", "{n} inserted{}", if ps_core::i18n::is_en() { "" } else if n == 1 { "a" } else { "e" }),
-            });
+        let inserted = sections.iter().filter(|(k, _)| *own_settings(layer, k)).count();
+        section_heading(ui, tl("2 · COSA CAMBIA"), &match inserted {
+            0 if layer.additive => tl("nulla").to_string(),
+            0 => tl("come l'immagine").to_string(),
+            n => tr!("{n} di {}", "{n} of {}", sections.len()),
         });
+        ui.add_space(theme::space::XS);
         // One open at a time, remembered between sessions.
         let key_of = |k: &str| format!("layer-open:{k}");
-        let mut open = sections.iter().map(|(k, _)| *k).find(|k| collapsed.contains(&key_of(k)));
-        for key in &inserted {
-            ui.push_id(key, |ui| adjustment(ui, layer, key, &mut open, mono, wavelet_start, smart_start, actions));
-        }
-        let missing: Vec<&str> = sections.iter().map(|(k, _)| *k).filter(|k| !inserted.contains(k)).collect();
-        if !missing.is_empty() {
-            ui.add_space(theme::space::XS);
-            ui.menu_button((ICON_ADD.rich_text(), tl("Inserisci regolazione")), |ui| {
-                for key in &missing {
-                    let (icon, title) = section_title(key);
-                    if ui.button((icon.rich_text(), title)).clicked() {
+        let mut open = sections.iter().map(|(k, _)| *k).find(|k| collapsed.contains(&key_of(k)) && *own_settings(layer, k));
+        ui.horizontal_wrapped(|ui| {
+            for (key, label) in &sections {
+                let mine = *own_settings(layer, key);
+                let is_open = open == Some(*key);
+                let (icon, title) = section_title(key);
+                let text = (icon.rich_text().color(if mine { ACCENT } else { TEXT_WEAK }), RichText::new(*label).color(if mine { TEXT } else { TEXT_WEAK }));
+                let tip = if mine { tr!("{title}: proprio di questa zona. Clic per vederlo", "{title}: this zone's own. Click to see it") } else { tr!("{title}: come l'immagine intera. Clic per cambiarlo in questa zona", "{title}: as the whole image. Click to change it in this zone") };
+                if ui.add(egui::Button::selectable(is_open, text)).on_hover_text(tip).clicked() {
+                    if !mine {
                         *own_settings(layer, key) = true;
-                        open = Some(key);
-                        ui.close();
+                        open = Some(*key);
+                    } else {
+                        open = if is_open { None } else { Some(*key) };
                     }
                 }
-            });
-        }
-        if inserted.is_empty() {
-            hint(ui, tl("Senza regolazioni la maschera non cambia nulla: inseriscine una."));
+            }
+        });
+        match open {
+            Some(key) => {
+                ui.add_space(theme::space::S);
+                ui.push_id(key, |ui| adjustment(ui, layer, key, &mut open, mono, wavelet_start, smart_start, actions));
+            }
+            None if inserted == 0 => hint(ui, tl("Scegli qui sopra cosa cambiare in questa zona: il resto segue l'immagine intera.")),
+            None => {}
         }
         for (k, _) in &sections {
             collapsed.remove(&key_of(k));
@@ -2225,8 +2215,8 @@ fn layer_editor(ui: &mut Ui, layer: &mut Layer, state: &mut LayerUi, actions: &m
     });
 }
 
-/// One of the mask's adjustments: a row (open/close, own settings or the image's) and, when
-/// open, its controls.
+/// The open adjustment of a mask: its title, a button that gives it back to the whole image,
+/// and its controls.
 #[allow(clippy::too_many_arguments)]
 fn adjustment<'k>(
     ui: &mut Ui,
@@ -2239,34 +2229,22 @@ fn adjustment<'k>(
     actions: &mut Vec<PanelAction>,
 ) {
     let (icon, title) = section_title(key);
-    let is_open = *open == Some(key);
     let id = layer.id;
-    let row = ui
-        .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
-            ui.horizontal(|ui| {
-                ui.set_width(ui.available_width());
-                let mine = *own_settings(layer, key);
-                let chevron = if is_open { ICON_KEYBOARD_ARROW_DOWN } else { ICON_KEYBOARD_ARROW_RIGHT };
-                // Not selectable: a text label would take the click that opens the adjustment.
-                ui.add(egui::Label::new(chevron.rich_text().color(TEXT_WEAK)).selectable(false));
-                ui.add(egui::Label::new(icon.rich_text().size(theme::size::BODY + 3.0).color(if mine { ACCENT } else { TEXT_WEAK })).selectable(false));
-                ui.add(egui::Label::new(RichText::new(title).color(if mine { TEXT } else { TEXT_WEAK })).selectable(false));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let tip = if layer.additive { tl("Togli questa regolazione dalla maschera") } else { tl("Togli questa regolazione dalla maschera (torna a quella dell'immagine)") };
-                    if icon_button(ui, ICON_CLOSE, tip).clicked() {
-                        *own_settings(layer, key) = false;
-                        if *open == Some(key) {
-                            *open = None;
-                        }
-                    }
-                });
-            });
-        })
-        .response
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if row.clicked() {
-        *open = if is_open { None } else { Some(key) };
-    }
+    ui.horizontal(|ui| {
+        ui.label(icon.rich_text().size(theme::size::BODY + 3.0).color(ACCENT));
+        ui.label(RichText::new(title).strong().color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (text, tip) = if layer.additive {
+                (tl("Togli"), tl("Togli questa regolazione dalla maschera"))
+            } else {
+                (tl("Come l'immagine"), tl("Togli questa regolazione dalla maschera (torna a quella dell'immagine)"))
+            };
+            if ui.add(egui::Button::new((ICON_CLOSE.rich_text(), text)).frame(false)).on_hover_text(tip).clicked() {
+                *own_settings(layer, key) = false;
+                *open = None;
+            }
+        });
+    });
     if *open != Some(key) {
         return;
     }
@@ -2288,20 +2266,15 @@ fn adjustment<'k>(
     ui.painter().vline(rect.left() + 5.0, rect.y_range(), Stroke::new(1.5, ACCENT_DIM));
 }
 
-/// Mask tools. The overlay and the drag tool belong to the selected layer: using them here
-/// selects this one.
-#[allow(clippy::too_many_arguments)]
-fn mask_editor(
-    ui: &mut Ui,
-    mask: &mut ps_core::mask::MaskSpec,
-    id: u64,
-    selected: &mut Option<u64>,
-    show_mask: &mut bool,
-    tool: &mut LayerTool,
-    brush: &mut BrushSettings,
-) {
+/// The zone of a mask: how it is found or drawn, the tools on the image, its edge.
+fn mask_editor(ui: &mut Ui, mask: &mut ps_core::mask::MaskSpec, id: u64, selected: &mut Option<u64>, show_mask: &mut bool, tool: &mut LayerTool) {
     let manual = matches!(mask.shape, MaskShape::Ellipse { .. } | MaskShape::Rectangle { .. });
-    mask_tools(ui, id, manual, &mut mask.strokes, selected, show_mask, tool, brush);
+    match mask.shape {
+        MaskShape::Auto(_) => note(ui, tl("Si trova da sola sull'immagine. Col pennello puoi aggiungere o togliere un pezzo.")),
+        MaskShape::Empty => note(ui, tl("Dipingi sull'immagine dove vuoi cambiare qualcosa.")),
+        _ => note(ui, tl("Sposta la forma sull'immagine o trascinane gli angoli; col pennello puoi ritoccarla.")),
+    };
+    mask_tools(ui, id, manual, selected, show_mask, tool);
     ui.add_space(theme::space::S);
     if let MaskShape::Ellipse { angle, .. } = &mut mask.shape {
         ParamSlider::new(tl("Rotazione"), angle, -90.0..=90.0, 0.0).decimals(0).suffix("°").show(ui);
@@ -2309,62 +2282,46 @@ fn mask_editor(
     if mask.shape != MaskShape::Empty {
         ParamSlider::new(tl("Sfumatura"), &mut mask.feather, 0.0..=40.0, 4.0).decimals(1).suffix(" px").help(tl("Morbidezza del bordo della forma")).show(ui);
     }
-    toggle_row(ui, &mut mask.invert, tl("Inverti"));
+    toggle_row(ui, &mut mask.invert, tl("Inverti (cambia tutto tranne la zona)"));
 }
 
 /// Temporary memory flag: the selected mask's tools were on screen this frame.
 pub const MASK_TOOLS_SHOWN: &str = "mask-tools-shown";
 
-/// Show-on-image switch, what dragging on the image does (pan, move the shape, paint) and the
-/// brush and its strokes, for the mask with id `id`. Using them selects that mask.
-#[allow(clippy::too_many_arguments)]
-fn mask_tools(
-    ui: &mut Ui,
-    id: u64,
-    has_shape: bool,
-    strokes: &mut Vec<ps_core::mask::Stroke>,
-    selected: &mut Option<u64>,
-    show_mask: &mut bool,
-    tool: &mut LayerTool,
-    brush: &mut BrushSettings,
-) {
+/// One row of tools for the mask with id `id`: paint it (the brush's own bar then comes up over
+/// the image), move its shape, show it on the image. Using them selects that mask.
+fn mask_tools(ui: &mut Ui, id: u64, has_shape: bool, selected: &mut Option<u64>, show_mask: &mut bool, tool: &mut LayerTool) {
     let is_selected = *selected == Some(id);
     if is_selected {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(MASK_TOOLS_SHOWN), true));
     }
     let mut show = is_selected && *show_mask;
-    let mut current_tool = if is_selected { *tool } else { LayerTool::None };
-    toggle_row(ui, &mut show, tl("Mostra sull'immagine"));
-    ui.add_space(theme::space::XS);
-    let mut options = vec![(LayerTool::None, Some(ICON_PAN_TOOL), tl("Sposta vista"))];
-    if has_shape {
-        options.push((LayerTool::Shape, Some(ICON_OPEN_WITH), tl("Forma")));
-    }
-    options.push((LayerTool::Brush, Some(ICON_BRUSH), tl("Pennello")));
-    segmented(ui, &mut current_tool, &options);
-    if show != (is_selected && *show_mask) || current_tool != (if is_selected { *tool } else { LayerTool::None }) {
-        (*selected, *show_mask, *tool) = (Some(id), show, current_tool);
-    }
-
-    if current_tool == LayerTool::Brush {
-        ui.add_space(theme::space::S);
-        segmented(ui, &mut brush.erase, &[(false, Some(ICON_BRUSH), tl("Aggiungi")), (true, Some(ICON_INK_ERASER), tl("Togli"))]);
-        ParamSlider::new(tl("Dimensione"), &mut brush.radius, 1.0..=300.0, 20.0).decimals(0).logarithmic().suffix(" px").help(tl("Tasti [ e ] per cambiarla")).show(ui);
-        ParamSlider::new(tl("Durezza"), &mut brush.hardness, 0.0..=1.0, 0.5).show(ui);
-        hint(ui, &tr!("Tieni premuto {} per togliere al volo.", "Hold {} to erase on the fly.", theme::alt_key()));
-    }
-    if !strokes.is_empty() {
-        ui.horizontal(|ui| {
-            hint(ui, &tr!("{} pennellate", "{} strokes", strokes.len()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new((ICON_DELETE.rich_text(), tl("Cancella"))).frame(false)).clicked() {
-                    strokes.clear();
-                }
-                if ui.add(egui::Button::new((ICON_UNDO.rich_text(), tl("Ultima"))).frame(false)).on_hover_text(tl("Togli l'ultima pennellata")).clicked() {
-                    strokes.pop();
-                }
-            });
+    let mut current = if is_selected { *tool } else { LayerTool::None };
+    ui.horizontal(|ui| {
+        let painting = current == LayerTool::Brush;
+        let paint = ui.add(egui::Button::selectable(painting, (ICON_BRUSH.rich_text().color(if painting { ACCENT } else { TEXT }), RichText::new(tl("Dipingi")).strong())));
+        if paint.on_hover_text(tl("Dipingi sull'immagine; clic di nuovo (o Esc) per smettere")).clicked() {
+            current = if painting { LayerTool::None } else { LayerTool::Brush };
+        }
+        if has_shape {
+            let shaping = current == LayerTool::Shape;
+            let shape = ui.add(egui::Button::selectable(shaping, (ICON_OPEN_WITH.rich_text().color(if shaping { ACCENT } else { TEXT }), tl("Sposta la forma"))));
+            if shape.on_hover_text(tl("Trascina la forma o i suoi angoli sull'immagine")).clicked() {
+                current = if shaping { LayerTool::None } else { LayerTool::Shape };
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (icon, tip) = if show { (ICON_VISIBILITY, tl("Nascondi la zona sull'immagine (H)")) } else { (ICON_VISIBILITY_OFF, tl("Mostra la zona sull'immagine (H)")) };
+            if ui.add(egui::Button::new(icon.rich_text().size(theme::size::ICON).color(if show { ACCENT } else { TEXT })).frame(false)).on_hover_text(tip).clicked() {
+                show = !show;
+            }
         });
+    });
+    if current == LayerTool::Brush {
+        crate::brush::panel_hint(ui);
+    }
+    if show != (is_selected && *show_mask) || current != (if is_selected { *tool } else { LayerTool::None }) {
+        (*selected, *show_mask, *tool) = (Some(id), show, current);
     }
 }
 
@@ -2431,7 +2388,7 @@ pub fn contrast_body(ui: &mut Ui, p: &mut ContrastParams) {
 pub const RINGING_SWITCH_SHOWN: &str = "ringing-switch-shown";
 
 /// `state`: the mask tools' shared state (the brush paints over the ring). `show_ringing`:
-/// draw the ring found under the strokes.
+/// draw how much each point is lifted.
 pub fn dering_body(ui: &mut Ui, p: &mut DeringParams, why: &[String], show_ringing: &mut bool, state: LayerUi) {
     let painted = p.strokes.iter().any(|s| !s.erase);
     // Nothing happens until the ring has been painted: say it first, in a box that can't be missed.
@@ -2444,19 +2401,13 @@ pub fn dering_body(ui: &mut Ui, p: &mut DeringParams, why: &[String], show_ringi
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label((if painted { ICON_CHECK_CIRCLE } else { ICON_BRUSH }).rich_text().size(theme::size::ICON).color(if painted { theme::SUCCESS } else { ACCENT }));
-                ui.label(RichText::new(if painted { tl("Area dipinta: l'anello viene schiarito lì") } else { tl("Dipingi l'anello con il pennello") }).strong().color(TEXT));
+                ui.label(RichText::new(if painted { tl("Anello dipinto: sparisce dove passi") } else { tl("Dipingi l'anello scuro") }).strong().color(TEXT));
             });
-            if !painted {
-                note(ui, tl("Questa correzione agisce solo dove passi il pennello: l'area dipinta è proprio quella corretta."));
-            }
+            note(ui, tl("Passa il pennello sull'anello, poco più largo di lui: si schiarisce subito fino al livello di ciò che ha accanto. Il cielo, il bordo e le bande larghe restano come sono."));
             ui.add_space(theme::space::XS);
-            let LayerUi { selected, show_mask, tool, brush, .. } = state;
-            mask_tools(ui, ps_core::pipeline::RING_MASK, false, &mut p.strokes, selected, show_mask, tool, brush);
+            let LayerUi { selected, show_mask, tool, .. } = state;
+            mask_tools(ui, ps_core::pipeline::RING_MASK, false, selected, show_mask, tool);
         });
-    hint(
-        ui,
-        tl("Passa sopra l'anello scuro (appena dentro il bordo del pianeta, nel cielo attorno, accanto a un cratere), un po' più largo di lui. Sotto la pennellata ogni avvallamento scuro più stretto della pennellata viene riempito fino al livello di ciò che ha accanto; il bordo netto resta. Spegni \"Mostra sull'immagine\" per vedere il risultato."),
-    );
     ui.add_space(theme::space::S);
     ui.add_enabled_ui(painted, |ui| {
         ParamSlider::new(tl("Intensità"), &mut p.strength, 0.0..=1.0, 1.0).help(tl("0 = spento, 1 = anello schiarito del tutto")).show(ui);
@@ -2464,10 +2415,10 @@ pub fn dering_body(ui: &mut Ui, p: &mut DeringParams, why: &[String], show_ringi
         toggle_row(ui, show_ringing, tl("Mostra quanto viene schiarito")).on_hover_text(tl("In magenta, quanto viene schiarito ogni punto"));
     });
     advanced(ui, "dering-advanced", tl("AVANZATE"), false, |ui| {
-        ParamSlider::new(tl("Larghezza anello"), &mut p.width, 0.0..=16.0, 0.0)
+        ParamSlider::new(tl("Larghezza anello"), &mut p.width, 0.0..=24.0, 0.0)
             .decimals(0)
             .suffix(" px")
-            .help(tl("0 = misurata da sola. Se resta una parte dell'anello, aumentala; se schiarisce anche ciò che ha accanto, diminuiscila"))
+            .help(tl("0 = dalla pennellata. Se resta una parte dell'anello, aumentala; se schiarisce anche ciò che ha accanto, diminuiscila"))
             .show(ui);
         why_box(ui, why);
     });

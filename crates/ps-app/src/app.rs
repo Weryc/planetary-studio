@@ -6,7 +6,8 @@ use crate::choose_ui::{Choice, ChooseEditor};
 use crate::mono_rgb_ui::{MonoJob, MonoRgbEditor, MonoRgbOutcome};
 use crate::mosaic_ui::{MosaicEditor, MosaicOutcome};
 use crate::derotation_ui::{Derotated, DerotationEditor, DerotationOutcome, StackJob};
-use crate::panels::{self, BrushSettings, LayerTemplate, LayerTool, LayerUi, MaskThumbView, PanelAction, PickTarget, PsfPreview, StageStatus, ToneParts, format_duration};
+use crate::brush::{self, BrushSettings};
+use crate::panels::{self, LayerTemplate, LayerTool, LayerUi, MaskThumbView, PanelAction, PickTarget, PsfPreview, StageStatus, ToneParts, format_duration};
 use crate::prefs::{self as prefs_group, Preferences, SettingsWindow};
 use crate::theme::{self, ACCENT, BORDER, TEXT, TEXT_WEAK};
 use crate::viewer::{BrushView, Compare, CropAction, Overlay, ShapeKind, Tool, Viewer};
@@ -321,6 +322,9 @@ pub struct PlanetaryStudio {
     deconv_compare: Option<DeconvCompare>,
     /// The pointer was over the image last frame (Space then means "show the original").
     canvas_hovered: bool,
+    /// The brush stroke being painted (image points), sent with the request so its effect is
+    /// seen while painting; it joins the pipeline when the stroke ends.
+    live_stroke: Option<Vec<[f32; 2]>>,
     /// What the canvas showed last frame (Space can override the chosen comparison).
     shown_compare: Compare,
     /// Show where sharpening left rings (from the Dering card).
@@ -440,6 +444,7 @@ impl PlanetaryStudio {
             psf_note: None,
             deconv_compare: None,
             canvas_hovered: false,
+            live_stroke: None,
             shown_compare: Compare::After,
             show_ringing: false,
             smart_view: SmartView::None,
@@ -1982,7 +1987,25 @@ impl PlanetaryStudio {
         let mask_overlay = self.selected_layer.filter(|_| self.show_mask);
         let luminance = doc.luminance.as_ref().map(|l| l.cropped.clone());
         let overlay = doc.overlay();
-        let pipeline = self.processed_pipeline(doc);
+        let mut pipeline = self.processed_pipeline(doc);
+        // The stroke being painted, so its effect shows at once: only when the last preview is
+        // done, or the worker would restart at every point and never finish one.
+        if let Some(points) = &self.live_stroke {
+            if self.worker.is_busy() {
+                return;
+            }
+            let erase = self.brush.erase ^ ctx.input(|i| i.modifiers.alt);
+            let stroke = BrushStroke { points: points.clone(), radius: self.brush.radius, hardness: self.brush.hardness, erase };
+            match self.selected_layer {
+                Some(RING_MASK) => pipeline.dering.params.strokes.push(stroke),
+                Some(id) => {
+                    if let Some(layer) = pipeline.layer_mut(id) {
+                        layer.mask.strokes.push(stroke);
+                    }
+                }
+                None => {}
+            }
+        }
         // Quick preview while a control in the panel is being dragged and the settings change.
         let dragging = self.prefs.fast_preview && roi.is_none() && !self.canvas_hovered && ctx.input(|i| i.pointer.any_down());
         let changing = self.last_request.as_ref().is_none_or(|k| k.proxy > 1 || k.pipeline != pipeline);
@@ -2135,17 +2158,8 @@ impl PlanetaryStudio {
         if self.picking.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.picking = None;
         }
-        if self.layer_tool == LayerTool::Brush {
-            let (bigger, smaller) = ctx.input(|i| (i.key_pressed(Key::CloseBracket), i.key_pressed(Key::OpenBracket)));
-            if bigger {
-                self.brush.radius = (self.brush.radius * 1.25).min(300.0);
-            }
-            if smaller {
-                self.brush.radius = (self.brush.radius / 1.25).max(1.0);
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.layer_tool = LayerTool::None;
-            }
+        if self.layer_tool == LayerTool::Brush && brush::shortcuts(ctx, &mut self.brush, &mut self.show_mask).done {
+            self.layer_tool = LayerTool::None;
         }
         // 1‥8: the panel's tabs, in the order shown (the numbers in their tooltips).
         if let Some(doc) = &self.document {
@@ -2550,6 +2564,8 @@ impl PlanetaryStudio {
             (f(&TOGGLE_ROI), tl("Anteprima solo su una regione (ROI)")),
             (f(&CROP), tl("Ritaglia (Invio applica, Esc annulla)")),
             ("[ / ]".to_string(), tl("Pennello più piccolo / più grande")),
+            ("⇧[ / ⇧]".to_string(), tl("Pennello più morbido / più duro")),
+            ("E · H".to_string(), tl("Pennello: gomma · mostra o nascondi la zona")),
             (tr!("{} (tieni)", "{} (hold)", theme::alt_key()), tl("Il pennello toglie invece di aggiungere")),
             (format!("+ / − · {}", pair(&FIT, &ACTUAL_SIZE)), tl("Ingrandisci, riduci · adatta / 100 %")),
             (tl("Doppio clic su un titolo").to_string(), tl("Escludi o riattiva il modulo")),
@@ -2977,7 +2993,7 @@ impl PlanetaryStudio {
         let time_known = self.document.as_ref().is_some_and(|d| self.shot(d).precise_time().is_some());
         let observer_known = !crate::export_info::observer(&self.prefs).is_empty();
         let resize_image = self.document.as_ref().map(|d| self.full_output.as_ref().filter(|o| o.source_gen == d.source_gen && o.image.width() == d.source.width()).map_or_else(|| Arc::clone(&d.source), |o| Arc::clone(&o.image)));
-        let Self { document, pipeline, prefs, psf_preview, psf_note, timings, warnings, selected_layer, show_mask, layer_tool, brush, mask_thumbs, side_width, show_ringing, smart_view, smart_legend, smart_compare, resize_preview, identify, last_output, .. } = self;
+        let Self { document, pipeline, prefs, psf_preview, psf_note, timings, warnings, selected_layer, show_mask, layer_tool, mask_thumbs, side_width, show_ringing, smart_view, smart_legend, smart_compare, resize_preview, identify, last_output, .. } = self;
         let tone_histogram = last_output.as_ref().map(|o| &o.tone_histogram);
         let curves_histogram = last_output.as_ref().map(|o| &o.curves_histogram);
         let Some(doc) = document else { return };
@@ -3052,7 +3068,7 @@ impl PlanetaryStudio {
                         let mut collapsed = !prefs.expanded.contains(&stage);
                         let was_collapsed = collapsed;
                         let is_active = active_stages.contains(&stage);
-                        let layer_ui = |selected, show_mask, tool, brush, folded| LayerUi { selected, show_mask, tool, brush, collapsed: folded, kind: doc.kind, adapt, mono, wavelet_start: &wavelet_start, smart_start: &auto_smart, thumbs: &*mask_thumbs, annotation: None };
+                        let layer_ui = |selected, show_mask, tool, folded| LayerUi { selected, show_mask, tool, collapsed: folded, kind: doc.kind, adapt, mono, wavelet_start: &wavelet_start, smart_start: &auto_smart, thumbs: &*mask_thumbs, annotation: None };
                         let buttons = match stage {
                             Stage::Align => panels::module_card(ui, stage, Some(&mut pipeline.align.enabled), is_active, &mut collapsed, status, |ui| {
                                 panels::align_body(ui, &mut pipeline.align.params, mono)
@@ -3079,7 +3095,7 @@ impl PlanetaryStudio {
                                 panels::contrast_body(ui, &mut pipeline.contrast.params)
                             }),
                             Stage::Dering => panels::module_card(ui, stage, Some(&mut pipeline.dering.enabled), is_active, &mut collapsed, status, |ui| {
-                                let state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut *brush, &mut prefs.collapsed_sections);
+                                let state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut prefs.collapsed_sections);
                                 panels::dering_body(ui, &mut pipeline.dering.params, &why.dering, &mut *show_ringing, state)
                             }),
                             Stage::Tone => panels::module_card(ui, stage, Some(&mut pipeline.tone.enabled), is_active, &mut collapsed, status, |ui| {
@@ -3098,7 +3114,7 @@ impl PlanetaryStudio {
                             Stage::Rings | Stage::Moons => panels::CardButtons::default(),
                             // The list of masks, then the selected one's editor: no card to fold.
                             Stage::Layers => {
-                                let mut state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut *brush, &mut prefs.collapsed_sections);
+                                let mut state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut prefs.collapsed_sections);
                                 state.annotation = Some(&mut identify.annotate);
                                 panels::masks_area(ui, &mut pipeline.layers, state, &mut actions);
                                 panels::CardButtons::default()
@@ -3129,11 +3145,11 @@ impl PlanetaryStudio {
                         if buttons.reset {
                             actions.push(PanelAction::ResetModule(stage));
                         }
-                        // Dering: opening its card is to paint, so the brush comes up with the painted
-                        // area shown; closing it puts the brush away.
+                        // Dering: opening its card is to paint, so the brush comes up with the zone hidden (the
+                        // correction shows while painting); closing it puts the brush away.
                         if stage == Stage::Dering && was_collapsed != collapsed {
                             if !collapsed {
-                                (*selected_layer, *show_mask, *layer_tool) = (Some(RING_MASK), true, LayerTool::Brush);
+                                (*selected_layer, *show_mask, *layer_tool) = (Some(RING_MASK), false, LayerTool::Brush);
                                 pipeline.dering.enabled = true;
                             } else if *selected_layer == Some(RING_MASK) {
                                 (*selected_layer, *show_mask, *layer_tool) = (None, false, LayerTool::None);
@@ -3403,7 +3419,7 @@ impl eframe::App for PlanetaryStudio {
         };
         // ⌥/Alt flips the brush between adding and removing.
         let erase = self.brush.erase ^ ctx.input(|i| i.modifiers.alt);
-        let brush = (tool == Tool::Brush).then_some(BrushView { radius: self.brush.radius, erase });
+        let brush = (tool == Tool::Brush).then_some(BrushView { radius: self.brush.radius, hardness: self.brush.hardness, erase });
         let show_mask = self.show_mask && self.selected_layer.is_some();
         let (mut crop_action, mut stroke, mut picked, mut new_preview) = (None, None, None, None);
         let mut probed = None;
@@ -3488,6 +3504,26 @@ impl eframe::App for PlanetaryStudio {
                         viewer.request_fit();
                     }
                 });
+                // The brush's bar, the same for the ring and for the masks.
+                if tool == Tool::Brush {
+                    let mut done = false;
+                    let (pipeline, brush_settings, show_zone, target) = (&mut self.pipeline, &mut self.brush, &mut self.show_mask, self.selected_layer);
+                    float(ui, "brush-bar", canvas.center_top() + Vec2::new(0.0, 52.0), egui::Align2::CENTER_TOP, &mut |ui| {
+                        let (what, strokes) = match target {
+                            Some(RING_MASK) => (tl("Anello da togliere").to_string(), &mut pipeline.dering.params.strokes),
+                            Some(id) => match pipeline.layer_mut(id) {
+                                Some(layer) => (layer.name.clone(), &mut layer.mask.strokes),
+                                None => return,
+                            },
+                            None => return,
+                        };
+                        done |= brush::bar(ui, &what, brush_settings, show_zone, strokes).done;
+                    });
+                    if done {
+                        self.layer_tool = LayerTool::None;
+                    }
+                }
+                self.live_stroke = out.painting;
                 self.hover = out.hover_pixel;
                 crop_action = out.crop_action;
                 stroke = out.stroke;
