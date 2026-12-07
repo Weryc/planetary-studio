@@ -633,7 +633,11 @@ pub fn apply(prepared: &Prepared, img: &Image, p: &SmartParams, subject: Option<
         }
     }
     if p.color == ColorMode::Rgb {
-        smooth_added_colour(&planes, &mut processed, w, h);
+        // Along the limb the channels' edges differ in width (blue is usually the blurriest):
+        // each sharpened on its own they would leave a red rim inside and a blue one outside.
+        // There only the brightness is sharpened, whatever the limb protection.
+        let limb: Vec<f32> = (0..w * h).map(|i| prepared.planes.iter().map(|pp| pp.band.get(i).copied().unwrap_or(0.0)).fold(0.0, f32::max)).collect();
+        smooth_added_colour(&planes, &mut processed, w, h, &limb);
     }
     let mut out = merge_planes(img, p.color, &planes, processed);
     if p.sky_floor > 0.0 {
@@ -787,8 +791,9 @@ fn towards_nyquist(want: f32, f: f32) -> f32 {
 }
 
 /// Red, green, blue sharpened each on its own: keep what they add to the brightness, and only
-/// the coarser part of what they add to the colour.
-fn smooth_added_colour(before: &[Vec<f32>], after: &mut [Vec<f32>], w: usize, h: usize) {
+/// the coarser part of what they add to the colour; none of it where `limb` is 1 (0‥1 per
+/// pixel: the edges against the sky).
+fn smooth_added_colour(before: &[Vec<f32>], after: &mut [Vec<f32>], w: usize, h: usize, limb: &[f32]) {
     let sigma = CHROMA_SIGMA;
     if before.len() != 3 || after.len() != 3 || sigma <= 0.0 {
         return;
@@ -799,7 +804,21 @@ fn smooth_added_colour(before: &[Vec<f32>], after: &mut [Vec<f32>], w: usize, h:
     for k in 0..3 {
         let colour: Vec<f32> = added[k].iter().zip(&lum).map(|(a, l)| a - l).collect();
         let colour = crate::mask::gaussian_approx(&colour, w, h, sigma);
-        after[k].par_iter_mut().enumerate().for_each(|(i, v)| *v = before[k][i] + lum[i] + colour[i]);
+        after[k].par_iter_mut().enumerate().for_each(|(i, v)| {
+            let b = before[k][i];
+            let sharpened = b + lum[i] + colour[i];
+            let t = limb.get(i).copied().unwrap_or(0.0);
+            if t <= 0.0 {
+                *v = sharpened;
+                return;
+            }
+            // Brightness only, as the luminance mode merges it: darkening scales the channels,
+            // so the sky beside the limb keeps its tint instead of turning to the blurriest one.
+            let l0 = LUMA[0] * before[0][i] + LUMA[1] * before[1][i] + LUMA[2] * before[2][i];
+            let l1 = l0 + lum[i];
+            let plain = if lum[i] >= 0.0 { b + lum[i] } else if l0 > 1e-6 { b * (l1.max(0.0) / l0) } else { l1.max(0.0) };
+            *v = sharpened + t * (plain - sharpened);
+        });
     }
 }
 
