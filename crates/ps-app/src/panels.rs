@@ -317,7 +317,7 @@ pub fn area_tabs(ui: &mut Ui, areas: &[(Group, usize)], current: &mut Group) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for (k, (group, count)) in areas.iter().enumerate() {
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
             let selected = *group == *current;
             let painter = ui.painter_at(rect);
             let fill = if selected { theme::SURFACE } else if response.hovered() { theme::SURFACE_HOVER } else { theme::PANEL };
@@ -339,18 +339,18 @@ pub fn area_tabs(ui: &mut Ui, areas: &[(Group, usize)], current: &mut Group) {
             // A single word still too wide (narrow tabs, longer names in English): a smaller font.
             let widest = lines.iter().map(|l| text_width(&font, l)).fold(0.0f32, f32::max);
             if widest > width - 4.0 {
-                font.size = (font.size * (width - 4.0) / widest).max(8.5);
+                font.size = (font.size * (width - 4.0) / widest).max(theme::size::CHART);
             }
             let icon_y = if lines.len() == 1 { 15.0 } else { 11.0 };
             painter.text(rect.center_top() + Vec2::new(0.0, icon_y), egui::Align2::CENTER_CENTER, icon.codepoint, egui::FontId::new(18.0, icon.font_family()), if selected { ACCENT } else { colour });
             for (k, line) in lines.iter().enumerate() {
-                let y = if lines.len() == 1 { 34.0 } else { 27.0 + 11.0 * k as f32 };
+                let y = if lines.len() == 1 { 36.0 } else { 28.0 + 12.5 * k as f32 };
                 painter.text(rect.center_top() + Vec2::new(0.0, y), egui::Align2::CENTER_CENTER, *line, font.clone(), colour);
             }
             if *count > 0 {
                 let badge = rect.right_top() + Vec2::new(-11.0, 10.0);
-                painter.circle_filled(badge, 7.0, theme::SUCCESS);
-                painter.text(badge, egui::Align2::CENTER_CENTER, count.to_string(), egui::FontId::proportional(9.5), Color32::BLACK);
+                painter.circle_filled(badge, 8.0, theme::SUCCESS);
+                painter.text(badge, egui::Align2::CENTER_CENTER, count.to_string(), egui::FontId::proportional(theme::size::CHART), Color32::BLACK);
             }
             response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Tab, true, selected, name));
             let tip = format!("{} ({}){}", group.label(), k + 1, if *count > 0 { tr!(" · {count} attivi", " · {count} active") } else { String::new() });
@@ -384,27 +384,27 @@ pub struct CardButtons {
 #[allow(clippy::too_many_arguments)]
 pub fn module_card(ui: &mut Ui, stage: Stage, enabled: Option<&mut bool>, active: bool, collapsed: &mut bool, status: StageStatus, body: impl FnOnce(&mut Ui)) -> CardButtons {
     if stage == Stage::Layers {
-        card(ui, stage_icon(stage), stage.name(), CardStyle::Main, enabled, active, collapsed, status, None, body);
+        card(ui, stage_icon(stage), stage.name(), Some(&crate::help::stage(stage)), CardStyle::Main, enabled, active, collapsed, status, None, body);
         return CardButtons::default();
     }
     // Colour matching has one way to work: no automatic settings to offer.
     let mut buttons = CardButtons { auto: stage != Stage::PhotoColor, reset: true };
     let style = if stage == Stage::Smart { CardStyle::Featured } else { CardStyle::Main };
-    card(ui, stage_icon(stage), stage.name(), style, enabled, active, collapsed, status, Some(&mut buttons), body);
+    card(ui, stage_icon(stage), stage.name(), Some(&crate::help::stage(stage)), style, enabled, active, collapsed, status, Some(&mut buttons), body);
     buttons
 }
 
 /// A plain collapsible card for a tab's section (no switch, no buttons): the same look as the
 /// module cards. `collapsed`: whether it is folded.
 pub fn section_card(ui: &mut Ui, icon: MaterialIcon, title: &str, collapsed: &mut bool, body: impl FnOnce(&mut Ui)) {
-    card(ui, icon, title, CardStyle::Main, None, false, collapsed, StageStatus::default(), None, body);
+    card(ui, icon, title, None, CardStyle::Main, None, false, collapsed, StageStatus::default(), None, body);
 }
 
 /// A section card with the on/off switch on the right, like the module cards', whose body stays
 /// usable while it is off (the switch only turns its effect on the image on and off).
 pub fn switch_card(ui: &mut Ui, icon: MaterialIcon, title: &str, on: &mut bool, collapsed: &mut bool, body: impl FnOnce(&mut Ui)) {
     let active = *on;
-    card(ui, icon, title, CardStyle::Switch, Some(on), active, collapsed, StageStatus::default(), None, body);
+    card(ui, icon, title, None, CardStyle::Switch, Some(on), active, collapsed, StageStatus::default(), None, body);
 }
 
 /// How a card looks: a module card, the one to reach for first (highlighted, with a badge), or
@@ -428,6 +428,7 @@ fn card(
     ui: &mut Ui,
     icon: MaterialIcon,
     title: &str,
+    help: Option<&str>,
     style: CardStyle,
     enabled: Option<&mut bool>,
     active: bool,
@@ -476,6 +477,11 @@ fn card(
             let tip = if nested || enabled.is_none() { tl("Clic: apri o chiudi") } else { tl("Clic: apri o chiudi · doppio clic: escludi o riattiva") };
             let tip = if featured { tr!("{tip}\nDi solito è la scheda più utile: da sola dà quasi tutta la nitidezza che l'immagine può avere", "{tip}\nUsually the most useful card: on its own it gives almost all the sharpness the image can have") } else { tip.to_string() };
             let title = ui.add(title).on_hover_text(tip);
+            if let Some(help) = help
+                && !nested
+            {
+                crate::widgets::help_icon(ui, help);
+            }
             let mut enabled = enabled;
             if title.double_clicked()
                 && !nested
@@ -508,12 +514,16 @@ fn card(
                         b.reset = icon_button(ui, ICON_RESTART_ALT, tl("Ripristina le impostazioni iniziali di questo modulo")).clicked();
                     }
                 }
+                // Only a slow card says how long it took (to know which one to switch off while
+                // trying settings); fast and cached ones stay quiet.
                 if on
                     && status.running.is_none()
                     && let Some(t) = status.timing
+                    && !t.cached
+                    && t.elapsed.as_secs_f32() >= 1.0
                 {
-                    let (text, color) = if t.cached { (tl("in cache").to_string(), SUCCESS) } else { (format_duration(t.elapsed), TEXT_WEAK) };
-                    ui.label(RichText::new(text).size(theme::size::SMALL).color(color));
+                    ui.label(RichText::new(format_duration(t.elapsed)).size(theme::size::SMALL).color(TEXT_WEAK))
+                        .on_hover_text(tr!("Tempo di calcolo di questa scheda: se rallenta le prove, spegnila e riaccendila alla fine", "Computing time of this card: if it slows your tries down, switch it off and back on at the end"));
                 }
             });
         })
@@ -1355,17 +1365,17 @@ fn response_graph(ui: &mut Ui, p: &SmartParams, bands: Option<(f32, f32)>) {
     if let Some((short, long)) = bands {
         let span = egui::Rect::from_x_y_ranges(x(1.0 / long.max(2.0))..=x(1.0 / short.max(2.0)), plot.top()..=plot.bottom());
         painter.rect_filled(span, 0.0, ACCENT_DIM.gamma_multiply(0.35));
-        painter.text(egui::pos2(span.center().x, plot.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, tl("bande"), egui::FontId::proportional(9.0), TEXT_WEAK);
+        painter.text(egui::pos2(span.center().x, plot.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, tl("bande"), egui::FontId::proportional(theme::size::CHART), TEXT_WEAK);
     }
     for px in [64.0f32, 16.0, 4.0, 2.0] {
-        painter.text(egui::pos2(x(1.0 / px), rect.bottom() - 1.0), egui::Align2::CENTER_BOTTOM, format!("{px:.0} px"), egui::FontId::proportional(9.0), TEXT_WEAK);
+        painter.text(egui::pos2(x(1.0 / px), rect.bottom() - 1.0), egui::Align2::CENTER_BOTTOM, format!("{px:.0} px"), egui::FontId::proportional(theme::size::CHART), TEXT_WEAK);
     }
     let points: Vec<egui::Pos2> = (0..=80).map(|i| 0.01 * 50f32.powf(i as f32 / 80.0)).map(|f| egui::pos2(x(f), y(p.target(f, cutoff)))).collect();
     painter.add(egui::Shape::line(points, Stroke::new(1.8, ACCENT)));
     let xc = x(cutoff);
     painter.line_segment([egui::pos2(xc, plot.top()), egui::pos2(xc, plot.bottom())], Stroke::new(1.0, TEXT_WEAK));
-    painter.text(egui::pos2(xc + 3.0, plot.top()), egui::Align2::LEFT_TOP, tl("limite del dettaglio"), egui::FontId::proportional(9.0), TEXT_WEAK);
-    painter.text(egui::pos2(plot.left(), plot.top()), egui::Align2::LEFT_TOP, tr!("picco ×{peak:.1}", "peak ×{peak:.1}"), egui::FontId::proportional(9.0), ACCENT);
+    painter.text(egui::pos2(xc + 3.0, plot.top()), egui::Align2::LEFT_TOP, tl("limite del dettaglio"), egui::FontId::proportional(theme::size::CHART), TEXT_WEAK);
+    painter.text(egui::pos2(plot.left(), plot.top()), egui::Align2::LEFT_TOP, tr!("picco ×{peak:.1}", "peak ×{peak:.1}"), egui::FontId::proportional(theme::size::CHART), ACCENT);
 }
 
 // ---- wavelets ----------------------------------------------------------------------------
@@ -1585,16 +1595,16 @@ fn wavelet_response_graph(ui: &mut Ui, p: &WaveletParams, cutoff: Option<f32>) {
     let y = |g: f32| plot.bottom() - (g.clamp(bottom, top) - bottom) / (top - bottom) * plot.height();
     painter.line_segment([egui::pos2(plot.left(), y(1.0)), egui::pos2(plot.right(), y(1.0))], Stroke::new(1.0, BORDER));
     for px in [32.0f32, 16.0, 8.0, 4.0, 2.0] {
-        painter.text(egui::pos2(x(1.0 / px), rect.bottom() - 1.0), egui::Align2::CENTER_BOTTOM, format!("{px:.0} px"), egui::FontId::proportional(9.0), TEXT_WEAK);
+        painter.text(egui::pos2(x(1.0 / px), rect.bottom() - 1.0), egui::Align2::CENTER_BOTTOM, format!("{px:.0} px"), egui::FontId::proportional(theme::size::CHART), TEXT_WEAK);
     }
     let points: Vec<egui::Pos2> = freqs.iter().zip(&gains).filter(|(f, _)| **f >= 1.0 / 64.0).map(|(&f, &g)| egui::pos2(x(f), y(g))).collect();
     painter.add(egui::Shape::line(points, Stroke::new(1.8, ACCENT)));
     if let Some(c) = cutoff.filter(|c| *c > 1.0 / 64.0 && *c < 0.5) {
         let xc = x(c);
         painter.line_segment([egui::pos2(xc, plot.top()), egui::pos2(xc, plot.bottom())], Stroke::new(1.0, TEXT_WEAK));
-        painter.text(egui::pos2(xc + 3.0, plot.top()), egui::Align2::LEFT_TOP, tl("limite del dettaglio"), egui::FontId::proportional(9.0), TEXT_WEAK);
+        painter.text(egui::pos2(xc + 3.0, plot.top()), egui::Align2::LEFT_TOP, tl("limite del dettaglio"), egui::FontId::proportional(theme::size::CHART), TEXT_WEAK);
     }
-    painter.text(egui::pos2(plot.left(), plot.top()), egui::Align2::LEFT_TOP, tr!("picco ×{peak:.1}", "peak ×{peak:.1}"), egui::FontId::proportional(9.0), ACCENT);
+    painter.text(egui::pos2(plot.left(), plot.top()), egui::Align2::LEFT_TOP, tr!("picco ×{peak:.1}", "peak ×{peak:.1}"), egui::FontId::proportional(theme::size::CHART), ACCENT);
 }
 
 // ---- colour ------------------------------------------------------------------------------

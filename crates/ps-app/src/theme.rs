@@ -65,8 +65,10 @@ pub mod size {
     pub const TITLE: f32 = 14.0;
     /// Controls and values.
     pub const BODY: f32 = 13.0;
-    /// Hints, section labels, units.
-    pub const SMALL: f32 = 11.0;
+    /// Hints, section labels, units: the smallest text of the interface.
+    pub const SMALL: f32 = 12.0;
+    /// Labels inside charts and plots, where room is short (never below this).
+    pub const CHART: f32 = 11.0;
     /// Large readouts (a measured value) and the title of an empty view.
     pub const VALUE: f32 = 17.0;
     pub const LEAD: f32 = 19.0;
@@ -105,9 +107,9 @@ pub fn apply(ctx: &egui::Context) {
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.text_styles = [
             (TextStyle::Heading, FontId::new(size::HEADING, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
-            (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(size::BODY, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(size::BODY, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(size::SMALL, FontFamily::Proportional)),
             (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
         ]
         .into();

@@ -2,6 +2,7 @@
 
 mod app;
 mod datetime;
+mod help;
 mod history;
 mod animation_ui;
 mod annotate;

@@ -661,7 +661,7 @@ impl Viewer {
             let (left, right) = if compare == Compare::Ab { (tl("A · FISSATA"), tl("B · IN MODIFICA")) } else { (tl("PRIMA"), tl("DOPO")) };
             for (text, x, align) in [(left, split_x - 10.0, egui::Align2::RIGHT_TOP), (right, split_x + 10.0, egui::Align2::LEFT_TOP)] {
                 // Below the view bar floating at the top of the canvas.
-                painter.text(pos2(x, canvas.top() + 56.0), align, text, FontId::proportional(10.0), Color32::from_white_alpha(200));
+                painter.text(pos2(x, canvas.top() + 56.0), align, text, FontId::proportional(theme::size::CHART), Color32::from_white_alpha(200));
             }
         }
 

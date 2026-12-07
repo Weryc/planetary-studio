@@ -223,7 +223,7 @@ impl<'a, N: emath::Numeric> ParamSlider<'a, N> {
         let mut changed = false;
         let modified = self.value.to_f64() != self.default.to_f64();
         ui.horizontal(|ui| {
-            let label_w = (ui.available_width() * 0.34).min(120.0);
+            let label_w = (ui.available_width() * 0.38).min(140.0);
             let row_h = ui.spacing().interact_size.y;
             ui.allocate_ui_with_layout(Vec2::new(label_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_width(label_w);
