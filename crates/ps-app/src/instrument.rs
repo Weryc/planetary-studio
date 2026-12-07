@@ -270,7 +270,7 @@ fn spectrum_graph(ui: &mut Ui, analysis: &Analysis, wavelet: &WaveletParams) {
     for px in [32.0f32, 16.0, 8.0, 4.0, 2.0] {
         let xx = x(1.0 / px);
         painter.line_segment([egui::pos2(xx, plot.top()), egui::pos2(xx, plot.bottom())], Stroke::new(1.0, BORDER));
-        painter.text(egui::pos2(xx, rect.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, format!("{px:.0} px"), egui::FontId::proportional(9.0), TEXT_WEAK);
+        painter.text(egui::pos2(xx, rect.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, format!("{px:.0} px"), egui::FontId::proportional(theme::size::CHART), TEXT_WEAK);
     }
     if let Some(s) = analysis.spectral {
         let curve =
@@ -279,12 +279,12 @@ fn spectrum_graph(ui: &mut Ui, analysis: &Analysis, wavelet: &WaveletParams) {
         painter.add(egui::Shape::line(curve(&|f| s.signal(f)), Stroke::new(1.5, ACCENT)));
         let xx = x(s.cutoff);
         painter.line_segment([egui::pos2(xx, plot.top()), egui::pos2(xx, plot.bottom())], Stroke::new(1.5, ACCENT));
-        painter.text(egui::pos2(xx + 3.0, plot.top()), egui::Align2::LEFT_TOP, tl("dettaglio"), egui::FontId::proportional(9.0), ACCENT);
+        painter.text(egui::pos2(xx + 3.0, plot.top()), egui::Align2::LEFT_TOP, tl("dettaglio"), egui::FontId::proportional(theme::size::CHART), ACCENT);
     }
     if let Some(o) = analysis.optics {
         let xx = x(o.cutoff.min(0.5));
         painter.line_segment([egui::pos2(xx, plot.top()), egui::pos2(xx, plot.bottom())], Stroke::new(1.0, WARNING));
-        painter.text(egui::pos2(xx - 3.0, plot.top() + 12.0), egui::Align2::RIGHT_TOP, tl("diffrazione"), egui::FontId::proportional(9.0), WARNING);
+        painter.text(egui::pos2(xx - 3.0, plot.top() + 12.0), egui::Align2::RIGHT_TOP, tl("diffrazione"), egui::FontId::proportional(theme::size::CHART), WARNING);
     }
     for (&(f, _), p) in analysis.power.iter().zip(&powers) {
         painter.circle_filled(egui::pos2(x(f), y(10f32.powf(*p))), 1.6, TEXT);
@@ -294,7 +294,7 @@ fn spectrum_graph(ui: &mut Ui, analysis: &Analysis, wavelet: &WaveletParams) {
         let peak = if wavelet.scale_mode == ScaleMode::Free { 0.3 / wavelet.scale(j) } else { 0.25 / wavelet.scale(j) };
         if (0.02..=0.5).contains(&peak) {
             let xx = x(peak);
-            painter.text(egui::pos2(xx, plot.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, format!("{}", j + 1), egui::FontId::proportional(10.0), TEXT);
+            painter.text(egui::pos2(xx, plot.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, format!("{}", j + 1), egui::FontId::proportional(theme::size::CHART), TEXT);
         }
     }
     hint(ui, tl("Spettro dell'immagine: puntini misurati, in arancio il segnale, in grigio il rumore. I numeri sono i livelli wavelet."));

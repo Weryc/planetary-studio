@@ -6,7 +6,8 @@ use crate::choose_ui::{Choice, ChooseEditor};
 use crate::mono_rgb_ui::{MonoJob, MonoRgbEditor, MonoRgbOutcome};
 use crate::mosaic_ui::{MosaicEditor, MosaicOutcome};
 use crate::derotation_ui::{Derotated, DerotationEditor, DerotationOutcome, StackJob};
-use crate::panels::{self, BrushSettings, LayerTemplate, LayerTool, LayerUi, MaskThumbView, PanelAction, PickTarget, PsfPreview, StageStatus, ToneParts, format_duration};
+use crate::brush::{self, BrushSettings};
+use crate::panels::{self, LayerTemplate, LayerTool, LayerUi, MaskThumbView, PanelAction, PickTarget, PsfPreview, StageStatus, ToneParts, format_duration};
 use crate::prefs::{self as prefs_group, Preferences, SettingsWindow};
 use crate::theme::{self, ACCENT, BORDER, TEXT, TEXT_WEAK};
 use crate::viewer::{BrushView, Compare, CropAction, Overlay, ShapeKind, Tool, Viewer};
@@ -58,6 +59,9 @@ const ZOOM_STEP: f32 = 1.25;
 const TOGGLE_ROI: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::R);
 const SPLIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::S);
 const CROP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::C);
+/// The settings of the open image, to paste on another (⌘⇧C, ⌘⇧V: ⌘C and ⌘V stay the text's).
+const COPY_SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C);
+const PASTE_SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V);
 
 const STORAGE_PREFS: &str = "preferences";
 /// Saved mosaics.
@@ -81,6 +85,15 @@ enum Event {
     LuminanceLoaded { name: String, plane: Vec<f32> },
     Exported { path: PathBuf, elapsed: Duration },
     Failed(String),
+}
+
+/// Settings taken with «Copia impostazioni», waiting to be pasted.
+struct CopiedSettings {
+    /// Already without what belongs to the image they come from (`develop::copyable`).
+    pipeline: Pipeline,
+    left: ps_core::develop::LeftBehind,
+    /// The file they come from.
+    from: String,
 }
 
 /// The question asked before a series is processed.
@@ -281,6 +294,7 @@ pub struct PlanetaryStudio {
     /// A saved mosaic's frames, being loaded.
     pending_mosaic: Option<Receiver<MosaicFrames>>,
     derotation_editor: DerotationEditor,
+    best_editor: crate::best_ui::BestEditor,
     /// Several images opened together, while the first one's pixels say what they show: the
     /// paths and the body (Jupiter and Saturn are derotated, the rest makes a mosaic).
     /// Several images opened together: what to do with them.
@@ -308,6 +322,9 @@ pub struct PlanetaryStudio {
     deconv_compare: Option<DeconvCompare>,
     /// The pointer was over the image last frame (Space then means "show the original").
     canvas_hovered: bool,
+    /// The brush stroke being painted (image points), sent with the request so its effect is
+    /// seen while painting; it joins the pipeline when the stroke ends.
+    live_stroke: Option<Vec<[f32; 2]>>,
     /// What the canvas showed last frame (Space can override the chosen comparison).
     shown_compare: Compare,
     /// Show where sharpening left rings (from the Dering card).
@@ -321,6 +338,8 @@ pub struct PlanetaryStudio {
     /// The series being chosen (files, folder, settings) and the one being processed.
     batch_dialog: Option<BatchDialog>,
     batch: Option<crate::batch::Run>,
+    /// «Copia impostazioni»: what «Incolla impostazioni» and «Applica a…» use.
+    copied: Option<CopiedSettings>,
     /// The saved-configurations window (from the equipment menu) and the name being typed.
     setups_open: bool,
     new_setup_name: String,
@@ -391,6 +410,7 @@ impl PlanetaryStudio {
             levels_pending: false,
             batch_dialog: None,
             batch: None,
+            copied: None,
             setups_open: false,
             new_setup_name: String::new(),
             shortcuts_open: false,
@@ -405,6 +425,7 @@ impl PlanetaryStudio {
             mosaic_editor: MosaicEditor::default(),
             pending_mosaic: None,
             derotation_editor: DerotationEditor::default(),
+            best_editor: Default::default(),
             choose_editor: ChooseEditor::default(),
             animation_editor: AnimationEditor::default(),
             mono_rgb_editor: MonoRgbEditor::default(),
@@ -423,6 +444,7 @@ impl PlanetaryStudio {
             psf_note: None,
             deconv_compare: None,
             canvas_hovered: false,
+            live_stroke: None,
             shown_compare: Compare::After,
             show_ringing: false,
             smart_view: SmartView::None,
@@ -635,10 +657,21 @@ impl PlanetaryStudio {
             Choice::MonoRgb => self.mono_rgb_editor.start(ctx, paths, body),
             Choice::MonoRgbDerotated => self.derotation_editor.start_channels(ctx, paths, body.filter(|b| crate::derotation_ui::derotates(*b)), None),
             Choice::Animation => self.animation_editor.start(ctx, paths, body),
+            Choice::Best => self.best_editor.start(ctx, paths, body),
         }
     }
 
     /// Several captures of one subject: the window that turns them into a GIF or a video.
+    /// «Qual è lo stack migliore?»: pick the stacks, then the window that ranks them.
+    fn new_best_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Stack da confrontare (anche tutti quelli di una cartella)")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+            && !paths.is_empty()
+        {
+            self.remember_open_dir(&paths);
+            self.best_editor.start(ctx, paths, None);
+        }
+    }
+
     fn new_animation_dialog(&mut self, ctx: &egui::Context) {
         if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tr!("Riprese per l'animazione", "Shots for the animation")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
@@ -698,7 +731,7 @@ impl PlanetaryStudio {
 
     /// Several captures of Jupiter or Saturn, whatever their names say.
     fn new_derotation_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Riprese di Giove o Saturno da deruotare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Riprese di Giove, Saturno o Marte da deruotare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
         {
             self.remember_open_dir(&paths);
@@ -865,11 +898,38 @@ impl PlanetaryStudio {
 
     /// "Elabora una serie…": choose the files, then what to do with them.
     fn batch_pick(&mut self) {
-        let picked = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Immagini da elaborare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files();
+        let mode = if self.document.is_some() { crate::batch::Mode::Current } else { crate::batch::Mode::Preprocessed };
+        self.batch_pick_with(tl("Immagini da elaborare"), mode);
+    }
+
+    /// «Applica a…»: the same series, with the copied settings (else those of the open image).
+    fn apply_to_pick(&mut self) {
+        let mode = if self.copied.is_some() { crate::batch::Mode::Copied } else { crate::batch::Mode::Current };
+        self.batch_pick_with(tl("Immagini a cui applicare le impostazioni"), mode);
+    }
+
+    fn batch_pick_with(&mut self, title: &str, mode: crate::batch::Mode) {
+        let picked = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(title).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files();
         let Some(files) = picked.filter(|f| !f.is_empty()) else { return };
         self.remember_open_dir(&files);
         let dir = files[0].parent().map(|p| p.join("elaborate"));
-        self.batch_dialog = Some(BatchDialog { files, dir, mode: if self.document.is_some() { crate::batch::Mode::Current } else { crate::batch::Mode::Preprocessed } });
+        self.batch_dialog = Some(BatchDialog { files, dir, mode });
+    }
+
+    /// «Copia impostazioni»: the open image's settings, without what belongs to its pixels.
+    fn copy_settings(&mut self) {
+        let Some(doc) = &self.document else { return };
+        let (pipeline, left) = ps_core::develop::copyable(&self.pipeline);
+        let from = file_name(&doc.path);
+        self.status = copied_message(&from, &left);
+        self.copied = Some(CopiedSettings { pipeline, left, from });
+    }
+
+    /// «Incolla impostazioni»: the copied settings on the open image (one step to undo).
+    fn paste_settings(&mut self, ctx: &egui::Context) {
+        let (Some(doc), Some(copied)) = (&self.document, &self.copied) else { return };
+        self.pipeline = ps_core::develop::pasted(&copied.pipeline, &doc.analysis);
+        self.status = tr!("impostazioni di {} incollate ({} per annullare)", "settings of {} pasted ({} to undo)", copied.from, ctx.format_shortcut(&UNDO));
     }
 
     /// The series window: what to do, where to save; then the progress.
@@ -884,8 +944,11 @@ impl PlanetaryStudio {
                 ui.label(caps(tl("IMPOSTAZIONI")));
                 ui.radio_value(&mut d.mode, crate::batch::Mode::Preprocessed, tl("Preelaborate (nitidezza, rumore, colore, livelli, calcolate per ognuna)"));
                 ui.add_enabled_ui(has_doc, |ui| {
-                    ui.radio_value(&mut d.mode, crate::batch::Mode::Current, tl("Quelle dell'immagine aperta (senza maschere e pennellate)"));
+                    ui.radio_value(&mut d.mode, crate::batch::Mode::Current, tl("Quelle dell'immagine aperta (senza maschere disegnate e pennellate)"));
                 });
+                if let Some(c) = &self.copied {
+                    ui.radio_value(&mut d.mode, crate::batch::Mode::Copied, tr!("Quelle copiate da {}", "Those copied from {}", c.from));
+                }
                 ui.add_space(theme::space::S);
                 ui.label(caps(tl("CARTELLA DI DESTINAZIONE")));
                 ui.horizontal(|ui| {
@@ -924,7 +987,10 @@ impl PlanetaryStudio {
                 strength: self.prefs.auto_strength,
                 scales: self.prefs.wavelet_scales,
                 setup: self.prefs.favorite_setup_value(),
-                current: self.pipeline.clone(),
+                current: match (d.mode, &self.copied) {
+                    (crate::batch::Mode::Copied, Some(c)) => c.pipeline.clone(),
+                    _ => ps_core::develop::copyable(&self.pipeline).0,
+                },
             };
             let _ = std::fs::create_dir_all(&job.dir);
             self.batch = Some(crate::batch::Run::start(ctx, job));
@@ -1597,6 +1663,8 @@ impl PlanetaryStudio {
             self.picking = None;
             doc.viewer.begin_crop();
             doc.viewer.straighten = doc.geometry.angle;
+            // The whole frame in view, its handles clear of the floating bars.
+            doc.viewer.request_fit();
         }
     }
 
@@ -1919,7 +1987,25 @@ impl PlanetaryStudio {
         let mask_overlay = self.selected_layer.filter(|_| self.show_mask);
         let luminance = doc.luminance.as_ref().map(|l| l.cropped.clone());
         let overlay = doc.overlay();
-        let pipeline = self.processed_pipeline(doc);
+        let mut pipeline = self.processed_pipeline(doc);
+        // The stroke being painted, so its effect shows at once: only when the last preview is
+        // done, or the worker would restart at every point and never finish one.
+        if let Some(points) = &self.live_stroke {
+            if self.worker.is_busy() {
+                return;
+            }
+            let erase = self.brush.erase ^ ctx.input(|i| i.modifiers.alt);
+            let stroke = BrushStroke { points: points.clone(), radius: self.brush.radius, hardness: self.brush.hardness, erase };
+            match self.selected_layer {
+                Some(RING_MASK) => pipeline.dering.params.strokes.push(stroke),
+                Some(id) => {
+                    if let Some(layer) = pipeline.layer_mut(id) {
+                        layer.mask.strokes.push(stroke);
+                    }
+                }
+                None => {}
+            }
+        }
         // Quick preview while a control in the panel is being dragged and the settings change.
         let dragging = self.prefs.fast_preview && roi.is_none() && !self.canvas_hovered && ctx.input(|i| i.pointer.any_down());
         let changing = self.last_request.as_ref().is_none_or(|k| k.proxy > 1 || k.pipeline != pipeline);
@@ -2049,6 +2135,12 @@ impl PlanetaryStudio {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&COPY_SETTINGS)) {
+            self.copy_settings();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&PASTE_SETTINGS)) {
+            self.paste_settings(ctx);
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&REDO) || i.consume_shortcut(&REDO_ALT)) {
             self.history.redo(&mut self.pipeline);
         }
@@ -2066,17 +2158,8 @@ impl PlanetaryStudio {
         if self.picking.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.picking = None;
         }
-        if self.layer_tool == LayerTool::Brush {
-            let (bigger, smaller) = ctx.input(|i| (i.key_pressed(Key::CloseBracket), i.key_pressed(Key::OpenBracket)));
-            if bigger {
-                self.brush.radius = (self.brush.radius * 1.25).min(300.0);
-            }
-            if smaller {
-                self.brush.radius = (self.brush.radius / 1.25).max(1.0);
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.layer_tool = LayerTool::None;
-            }
+        if self.layer_tool == LayerTool::Brush && brush::shortcuts(ctx, &mut self.brush, &mut self.show_mask).done {
+            self.layer_tool = LayerTool::None;
         }
         // 1‥8: the panel's tabs, in the order shown (the numbers in their tooltips).
         if let Some(doc) = &self.document {
@@ -2474,12 +2557,15 @@ impl PlanetaryStudio {
             (f(&QUICK_EXPORT), tl("Esporta accanto all'originale")),
             (format!("1 … {}", AREA_KEYS.len()), tl("Schede del pannello")),
             (pair(&UNDO, redo_shortcut()), tl("Annulla / ripeti")),
+            (pair(&COPY_SETTINGS, &PASTE_SETTINGS), tl("Copia / incolla le impostazioni")),
             (f(&SETTINGS), tl("Impostazioni")),
             (tl("Spazio (tieni)").to_string(), tl("Mostra l'originale")),
             (f(&SPLIT), tl("Vista divisa prima/dopo")),
             (f(&TOGGLE_ROI), tl("Anteprima solo su una regione (ROI)")),
             (f(&CROP), tl("Ritaglia (Invio applica, Esc annulla)")),
             ("[ / ]".to_string(), tl("Pennello più piccolo / più grande")),
+            ("⇧[ / ⇧]".to_string(), tl("Pennello più morbido / più duro")),
+            ("E · H".to_string(), tl("Pennello: gomma · mostra o nascondi la zona")),
             (tr!("{} (tieni)", "{} (hold)", theme::alt_key()), tl("Il pennello toglie invece di aggiungere")),
             (format!("+ / − · {}", pair(&FIT, &ACTUAL_SIZE)), tl("Ingrandisci, riduci · adatta / 100 %")),
             (tl("Doppio clic su un titolo").to_string(), tl("Escludi o riattiva il modulo")),
@@ -2608,17 +2694,20 @@ impl PlanetaryStudio {
                 if ui.add_enabled(self.batch.is_none(), egui::Button::new((ICON_PHOTO_LIBRARY.rich_text(), tl("Elabora una serie…")))).on_hover_text(tl("Più immagini con le stesse impostazioni, salvate in una cartella")).clicked() {
                     self.batch_pick();
                 }
+                if ui.add_enabled(io_free, egui::Button::new((ICON_LEADERBOARD.rich_text(), tl("Qual è lo stack migliore?…")))).on_hover_text(tl("Più stack della stessa sera ordinati per nitidezza: apri il migliore")).clicked() {
+                    self.new_best_dialog(ctx);
+                }
                 ui.separator();
                 if ui.add_enabled(io_free, egui::Button::new((ICON_GRID_VIEW.rich_text(), tl("Nuovo mosaico…")))).on_hover_text(tl("Unisci più immagini sovrapposte dello stesso soggetto (Luna, Sole…) in una sola")).clicked() {
                     self.new_mosaic_dialog(ctx);
                 }
-                if ui.add_enabled(io_free, egui::Button::new((ICON_AUTORENEW.rich_text(), tl("Derotazione…")))).on_hover_text(tl("Somma più riprese di Giove o Saturno portandole allo stesso istante con la rotazione del pianeta")).clicked() {
+                if ui.add_enabled(io_free, egui::Button::new((ICON_AUTORENEW.rich_text(), tl("Derotazione…")))).on_hover_text(tl("Somma più riprese di Giove, Saturno o Marte portandole allo stesso istante con la rotazione del pianeta")).clicked() {
                     self.new_derotation_dialog(ctx);
                 }
                 if ui.add_enabled(io_free, egui::Button::new((ICON_PALETTE.rich_text(), tl("Mono → RGB…")))).on_hover_text(tl("Unisci le immagini monocromatiche R, G, B (ed eventualmente L) in una a colori")).clicked() {
                     self.new_mono_rgb_dialog(ctx, false);
                 }
-                if ui.add_enabled(io_free, egui::Button::new((ICON_PALETTE.rich_text(), tl("Mono → RGB derotato…")))).on_hover_text(tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione di Giove o Saturno")).clicked() {
+                if ui.add_enabled(io_free, egui::Button::new((ICON_CHANGE_CIRCLE.rich_text(), tl("Mono → RGB derotato…")))).on_hover_text(tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione di Giove, Saturno o Marte")).clicked() {
                     self.new_mono_rgb_dialog(ctx, true);
                 }
                 let mosaic = self.document.as_ref().and_then(|d| d.mosaic.clone());
@@ -2648,6 +2737,20 @@ impl PlanetaryStudio {
                 }
                 ui.separator();
                 let has_doc = self.document.is_some();
+                let copy = egui::Button::new((ICON_CONTENT_COPY.rich_text(), tl("Copia impostazioni"))).shortcut_text(ctx.format_shortcut(&COPY_SETTINGS));
+                if ui.add_enabled(has_doc, copy).on_hover_text(tl(COPY_HELP)).clicked() {
+                    self.copy_settings();
+                }
+                let paste_tip = self.copied.as_ref().map_or_else(|| tl("Prima copia le impostazioni di un'altra immagine").to_string(), |c| copied_message(&c.from, &c.left));
+                let paste = egui::Button::new((ICON_CONTENT_PASTE.rich_text(), tl("Incolla impostazioni"))).shortcut_text(ctx.format_shortcut(&PASTE_SETTINGS));
+                if ui.add_enabled(has_doc && self.copied.is_some(), paste).on_hover_text(paste_tip).on_disabled_hover_text(tl("Prima copia le impostazioni di un'altra immagine")).clicked() {
+                    self.paste_settings(ctx);
+                }
+                let apply = egui::Button::new((ICON_PHOTO_LIBRARY.rich_text(), tl("Applica a…")));
+                if ui.add_enabled(self.batch.is_none() && (has_doc || self.copied.is_some()), apply).on_hover_text(tl("Scegli altre immagini: vengono elaborate con queste impostazioni e salvate in una cartella")).clicked() {
+                    self.apply_to_pick();
+                }
+                ui.separator();
                 if ui.add_enabled(has_doc && !self.cropping, egui::Button::new((ICON_CROP.rich_text(), tl("Ritaglia"))).shortcut_text(ctx.format_shortcut(&CROP))).clicked() {
                     self.start_crop();
                 }
@@ -2890,7 +2993,7 @@ impl PlanetaryStudio {
         let time_known = self.document.as_ref().is_some_and(|d| self.shot(d).precise_time().is_some());
         let observer_known = !crate::export_info::observer(&self.prefs).is_empty();
         let resize_image = self.document.as_ref().map(|d| self.full_output.as_ref().filter(|o| o.source_gen == d.source_gen && o.image.width() == d.source.width()).map_or_else(|| Arc::clone(&d.source), |o| Arc::clone(&o.image)));
-        let Self { document, pipeline, prefs, psf_preview, psf_note, timings, warnings, selected_layer, show_mask, layer_tool, brush, mask_thumbs, side_width, show_ringing, smart_view, smart_legend, smart_compare, resize_preview, identify, last_output, .. } = self;
+        let Self { document, pipeline, prefs, psf_preview, psf_note, timings, warnings, selected_layer, show_mask, layer_tool, mask_thumbs, side_width, show_ringing, smart_view, smart_legend, smart_compare, resize_preview, identify, last_output, .. } = self;
         let tone_histogram = last_output.as_ref().map(|o| &o.tone_histogram);
         let curves_histogram = last_output.as_ref().map(|o| &o.curves_histogram);
         let Some(doc) = document else { return };
@@ -2965,7 +3068,7 @@ impl PlanetaryStudio {
                         let mut collapsed = !prefs.expanded.contains(&stage);
                         let was_collapsed = collapsed;
                         let is_active = active_stages.contains(&stage);
-                        let layer_ui = |selected, show_mask, tool, brush, folded| LayerUi { selected, show_mask, tool, brush, collapsed: folded, kind: doc.kind, adapt, mono, wavelet_start: &wavelet_start, smart_start: &auto_smart, thumbs: &*mask_thumbs, annotation: None };
+                        let layer_ui = |selected, show_mask, tool, folded| LayerUi { selected, show_mask, tool, collapsed: folded, kind: doc.kind, adapt, mono, wavelet_start: &wavelet_start, smart_start: &auto_smart, thumbs: &*mask_thumbs, annotation: None };
                         let buttons = match stage {
                             Stage::Align => panels::module_card(ui, stage, Some(&mut pipeline.align.enabled), is_active, &mut collapsed, status, |ui| {
                                 panels::align_body(ui, &mut pipeline.align.params, mono)
@@ -2992,7 +3095,7 @@ impl PlanetaryStudio {
                                 panels::contrast_body(ui, &mut pipeline.contrast.params)
                             }),
                             Stage::Dering => panels::module_card(ui, stage, Some(&mut pipeline.dering.enabled), is_active, &mut collapsed, status, |ui| {
-                                let state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut *brush, &mut prefs.collapsed_sections);
+                                let state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut prefs.collapsed_sections);
                                 panels::dering_body(ui, &mut pipeline.dering.params, &why.dering, &mut *show_ringing, state)
                             }),
                             Stage::Tone => panels::module_card(ui, stage, Some(&mut pipeline.tone.enabled), is_active, &mut collapsed, status, |ui| {
@@ -3011,7 +3114,7 @@ impl PlanetaryStudio {
                             Stage::Rings | Stage::Moons => panels::CardButtons::default(),
                             // The list of masks, then the selected one's editor: no card to fold.
                             Stage::Layers => {
-                                let mut state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut *brush, &mut prefs.collapsed_sections);
+                                let mut state = layer_ui(&mut *selected_layer, &mut *show_mask, &mut *layer_tool, &mut prefs.collapsed_sections);
                                 state.annotation = Some(&mut identify.annotate);
                                 panels::masks_area(ui, &mut pipeline.layers, state, &mut actions);
                                 panels::CardButtons::default()
@@ -3042,11 +3145,11 @@ impl PlanetaryStudio {
                         if buttons.reset {
                             actions.push(PanelAction::ResetModule(stage));
                         }
-                        // Dering: opening its card is to paint, so the brush comes up with the painted
-                        // area shown; closing it puts the brush away.
+                        // Dering: opening its card is to paint, so the brush comes up with the zone hidden (the
+                        // correction shows while painting); closing it puts the brush away.
                         if stage == Stage::Dering && was_collapsed != collapsed {
                             if !collapsed {
-                                (*selected_layer, *show_mask, *layer_tool) = (Some(RING_MASK), true, LayerTool::Brush);
+                                (*selected_layer, *show_mask, *layer_tool) = (Some(RING_MASK), false, LayerTool::Brush);
                                 pipeline.dering.enabled = true;
                             } else if *selected_layer == Some(RING_MASK) {
                                 (*selected_layer, *show_mask, *layer_tool) = (None, false, LayerTool::None);
@@ -3096,10 +3199,11 @@ impl PlanetaryStudio {
                 ui.add_space(theme::space::L);
                 let cards = [
                     (Choice::Mosaic, ICON_GRID_VIEW, tl("Mosaico"), tl("Unisce immagini sovrapposte dello stesso soggetto (Luna, Sole…) in una sola")),
-                    (Choice::Derotation, ICON_AUTORENEW, tl("Derotazione (somma)"), tl("Somma più riprese di Giove o Saturno portandole allo stesso istante")),
+                    (Choice::Derotation, ICON_AUTORENEW, tl("Derotazione (somma)"), tl("Somma più riprese di Giove, Saturno o Marte portandole allo stesso istante")),
                     (Choice::MonoRgb, ICON_PALETTE, tl("Mono → RGB"), tl("Unisce le immagini monocromatiche R, G, B (e L) in una a colori, allineandole")),
-                    (Choice::MonoRgbDerotated, ICON_PALETTE, tl("Mono → RGB derotato"), tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione del pianeta (Giove, Saturno)")),
+                    (Choice::MonoRgbDerotated, ICON_CHANGE_CIRCLE, tl("Mono → RGB derotato"), tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione del pianeta (Giove, Saturno, Marte)")),
                     (Choice::Animation, ICON_MOVIE, tl("Animazione"), tl("Una GIF o un video fluido dalle riprese, allineate e interpolate fra l'una e l'altra")),
+                    (Choice::Best, ICON_LEADERBOARD, tl("Stack migliore"), tl("Ordina gli stack della stessa sera per nitidezza e apre il migliore")),
                 ];
                 let gap = 10.0;
                 let card_w = (width - gap) / 2.0;
@@ -3195,6 +3299,7 @@ impl PlanetaryStudio {
             Some(Choice::MonoRgb) => self.new_mono_rgb_dialog(ctx, false),
             Some(Choice::MonoRgbDerotated) => self.new_mono_rgb_dialog(ctx, true),
             Some(Choice::Animation) => self.new_animation_dialog(ctx),
+            Some(Choice::Best) => self.new_best_dialog(ctx),
             None => {}
         }
         if let Some(path) = picked {
@@ -3259,6 +3364,7 @@ impl eframe::App for PlanetaryStudio {
         match self.derotation_editor.show(ctx) {
             Some(DerotationOutcome::Create(job)) => self.create_derotation(ctx, *job),
             Some(DerotationOutcome::Channels(job)) => self.create_mono_rgb(ctx, *job),
+            Some(DerotationOutcome::Spin(make)) => self.animation_editor.start_spin(ctx, make),
             None => {}
         }
         match self.mono_rgb_editor.show(ctx) {
@@ -3267,6 +3373,9 @@ impl eframe::App for PlanetaryStudio {
             None => {}
         }
         self.animation_editor.show(ctx);
+        if let Some(path) = self.best_editor.show(ctx) {
+            self.load(ctx, path);
+        }
         if let Some(c) = self.choose_editor.show(ctx) {
             self.do_choice(ctx, c.choice, c.paths, c.body);
         }
@@ -3310,7 +3419,7 @@ impl eframe::App for PlanetaryStudio {
         };
         // ⌥/Alt flips the brush between adding and removing.
         let erase = self.brush.erase ^ ctx.input(|i| i.modifiers.alt);
-        let brush = (tool == Tool::Brush).then_some(BrushView { radius: self.brush.radius, erase });
+        let brush = (tool == Tool::Brush).then_some(BrushView { radius: self.brush.radius, hardness: self.brush.hardness, erase });
         let show_mask = self.show_mask && self.selected_layer.is_some();
         let (mut crop_action, mut stroke, mut picked, mut new_preview) = (None, None, None, None);
         let mut probed = None;
@@ -3342,20 +3451,24 @@ impl eframe::App for PlanetaryStudio {
                     });
                 };
                 let mut preview = self.preview;
-                float(ui, "view-bar", canvas.center_top() + Vec2::new(0.0, 8.0), egui::Align2::CENTER_TOP, &mut |ui| {
-                    segmented(ui, &mut preview, &[(PreviewMode::Full, Some(ICON_IMAGE), tl("Intera")), (PreviewMode::Roi, Some(ICON_CROP_FREE), "ROI")]);
-                    if roi_mode {
-                        segmented(ui, &mut self.tool, &[(Tool::Pan, Some(ICON_PAN_TOOL), ""), (Tool::Roi, Some(ICON_HIGHLIGHT_ALT), "")]);
-                    }
-                    ui.add(egui::Separator::default().vertical().spacing(10.0));
-                    // While comparing, the versions take the place of before/after.
-                    let options = if self.snapshot.is_some() {
-                        vec![(Compare::OnlyA, None, "A"), (Compare::Ab, Some(ICON_VERTICAL_SPLIT), "A | B"), (Compare::After, None, "B")]
-                    } else {
-                        vec![(Compare::After, None, tl("Dopo")), (Compare::Before, None, tl("Prima")), (Compare::Split, Some(ICON_VERTICAL_SPLIT), tl("Divisa"))]
-                    };
-                    segmented(ui, &mut self.compare, &options);
-                });
+                // While cropping only the crop tools are offered: the view bar would sit on the
+                // frame's top handles.
+                if !self.cropping {
+                    float(ui, "view-bar", canvas.center_top() + Vec2::new(0.0, 8.0), egui::Align2::CENTER_TOP, &mut |ui| {
+                        segmented(ui, &mut preview, &[(PreviewMode::Full, Some(ICON_IMAGE), tl("Intera")), (PreviewMode::Roi, Some(ICON_CROP_FREE), "ROI")]);
+                        if roi_mode {
+                            segmented(ui, &mut self.tool, &[(Tool::Pan, Some(ICON_PAN_TOOL), ""), (Tool::Roi, Some(ICON_HIGHLIGHT_ALT), "")]);
+                        }
+                        ui.add(egui::Separator::default().vertical().spacing(10.0));
+                        // While comparing, the versions take the place of before/after.
+                        let options = if self.snapshot.is_some() {
+                            vec![(Compare::OnlyA, None, "A"), (Compare::Ab, Some(ICON_VERTICAL_SPLIT), "A | B"), (Compare::After, None, "B")]
+                        } else {
+                            vec![(Compare::After, None, tl("Dopo")), (Compare::Before, None, tl("Prima")), (Compare::Split, Some(ICON_VERTICAL_SPLIT), tl("Divisa"))]
+                        };
+                        segmented(ui, &mut self.compare, &options);
+                    });
+                }
                 if self.snapshot.is_some() {
                     float(ui, "compare-bar", canvas.center_bottom() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_BOTTOM, &mut |ui| {
                         ui.label(ICON_COMPARE.rich_text().color(ACCENT));
@@ -3391,6 +3504,26 @@ impl eframe::App for PlanetaryStudio {
                         viewer.request_fit();
                     }
                 });
+                // The brush's bar, the same for the ring and for the masks.
+                if tool == Tool::Brush {
+                    let mut done = false;
+                    let (pipeline, brush_settings, show_zone, target) = (&mut self.pipeline, &mut self.brush, &mut self.show_mask, self.selected_layer);
+                    float(ui, "brush-bar", canvas.center_top() + Vec2::new(0.0, 52.0), egui::Align2::CENTER_TOP, &mut |ui| {
+                        let (what, strokes) = match target {
+                            Some(RING_MASK) => (tl("Anello da togliere").to_string(), &mut pipeline.dering.params.strokes),
+                            Some(id) => match pipeline.layer_mut(id) {
+                                Some(layer) => (layer.name.clone(), &mut layer.mask.strokes),
+                                None => return,
+                            },
+                            None => return,
+                        };
+                        done |= brush::bar(ui, &what, brush_settings, show_zone, strokes).done;
+                    });
+                    if done {
+                        self.layer_tool = LayerTool::None;
+                    }
+                }
+                self.live_stroke = out.painting;
                 self.hover = out.hover_pixel;
                 crop_action = out.crop_action;
                 stroke = out.stroke;
@@ -3588,6 +3721,23 @@ fn log_render(out: &crate::worker::Output) {
     }
 }
 
+/// What «Copia impostazioni» takes, in the tooltip.
+const COPY_HELP: &str = "Copia i moduli con le loro regolazioni e le maschere automatiche (soggetto, sfondo, anelli, lune), da incollare su un'altra immagine. Non copia il ritaglio, la rotazione, le maschere disegnate e le pennellate; lo spostamento dei canali si rimisura sull'altra immagine.";
+
+/// What was copied and what stayed behind, in words.
+fn copied_message(from: &str, left: &ps_core::develop::LeftBehind) -> String {
+    let mut out = tr!("impostazioni di {from} copiate: moduli e maschere automatiche", "settings of {from} copied: modules and automatic masks");
+    let mut stays = vec![tl("ritaglio e rotazione").to_string()];
+    if left.drawn_masks > 0 {
+        stays.push(tr!("{} maschere disegnate", "{} drawn masks", left.drawn_masks));
+    }
+    if left.strokes > 0 {
+        stays.push(tr!("{} pennellate", "{} brush strokes", left.strokes));
+    }
+    out.push_str(&tr!(" (restano qui: {})", " (staying here: {})", stays.join(", ")));
+    out
+}
+
 #[cfg(test)]
 mod open_tests {
     use super::*;
@@ -3601,6 +3751,18 @@ mod open_tests {
             let why = not_openable(Path::new(file)).unwrap_or_default();
             assert!(why.contains(word), "{file}: {why}");
         }
+    }
+
+    #[test]
+    fn copying_settings_says_what_stays_behind() {
+        let left = ps_core::develop::LeftBehind { drawn_masks: 2, strokes: 0 };
+        let it = ps_core::i18n::with_lang(ps_core::i18n::Lang::It, || copied_message("giove.tif", &left));
+        assert!(it.contains("giove.tif") && it.contains("ritaglio e rotazione") && it.contains("2 maschere disegnate") && !it.contains("pennellate"), "{it}");
+        let en = ps_core::i18n::with_lang(ps_core::i18n::Lang::En, || copied_message("giove.tif", &left));
+        assert!(en.contains("crop and rotation") && en.contains("2 drawn masks"), "{en}");
+        // ⌘⇧C and ⌘⇧V, apart from the plain C of the crop and the text's ⌘C/⌘V.
+        assert_ne!(COPY_SETTINGS, CROP);
+        assert_eq!((COPY_SETTINGS.logical_key, PASTE_SETTINGS.logical_key), (Key::C, Key::V));
     }
 
     #[test]

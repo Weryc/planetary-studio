@@ -20,6 +20,8 @@ pub enum Choice {
     MonoRgb,
     MonoRgbDerotated,
     Animation,
+    /// Which stack is the sharpest.
+    Best,
 }
 
 /// What the window decided.
@@ -82,6 +84,7 @@ fn availability(choice: Choice, facts: &[Facts], body: Option<Body>) -> Result<(
     match choice {
         Choice::Mosaic => Ok(()),
         Choice::Animation => Ok(()),
+        Choice::Best => Ok(()),
         Choice::Derotation => planet_only(not_derotatable),
         Choice::MonoRgb => channels(),
         Choice::MonoRgbDerotated => planet_only(not_derotatable).and_then(|_| channels()),
@@ -159,10 +162,11 @@ impl ChooseEditor {
             }
             let options = [
                 (Choice::Mosaic, ICON_GRID_VIEW, tl("Mosaico"), tl("Unisce immagini sovrapposte dello stesso soggetto (Luna, Sole…) in una sola")),
-                (Choice::Derotation, ICON_AUTORENEW, tl("Derotazione (somma)"), tl("Somma più riprese di Giove o Saturno portandole allo stesso istante")),
+                (Choice::Derotation, ICON_AUTORENEW, tl("Derotazione (somma)"), tl("Somma più riprese di Giove, Saturno o Marte portandole allo stesso istante")),
                 (Choice::MonoRgb, ICON_PALETTE, tl("Mono → RGB"), tl("Unisce le immagini monocromatiche R, G, B (e L) in una a colori, allineandole")),
-                (Choice::MonoRgbDerotated, ICON_PALETTE, tl("Mono → RGB derotato"), tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione del pianeta (Giove, Saturno)")),
+                (Choice::MonoRgbDerotated, ICON_CHANGE_CIRCLE, tl("Mono → RGB derotato"), tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione del pianeta (Giove, Saturno, Marte)")),
                 (Choice::Animation, ICON_MOVIE, tl("Animazione"), tl("Una GIF o un video fluido dalle riprese, allineate e interpolate fra l'una e l'altra")),
+                (Choice::Best, ICON_LEADERBOARD, tl("Stack migliore"), tl("Ordina gli stack per nitidezza e apri il migliore")),
             ];
             for (choice, icon, title, help) in options {
                 let available = availability(choice, &self.facts, self.body);

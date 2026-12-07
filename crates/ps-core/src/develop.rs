@@ -248,6 +248,52 @@ pub fn without_masks(p: &Pipeline) -> Pipeline {
     p
 }
 
+/// Ciò che «Copia impostazioni» lascia sull'immagine da cui copia, perché legato ai suoi pixel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftBehind {
+    /// Maschere a forma disegnata (ellisse, rettangolo) o fatte solo di pennellate.
+    pub drawn_masks: usize,
+    /// Pennellate: sulle maschere automatiche e del dering a pennello.
+    pub strokes: usize,
+}
+
+impl LeftBehind {
+    pub fn is_empty(&self) -> bool {
+        *self == LeftBehind::default()
+    }
+}
+
+/// Le impostazioni da copiare su un'altra immagine (della stessa sera, dello stesso soggetto):
+/// tutti i moduli con i loro parametri e le maschere a zona automatica (soggetto, sfondo,
+/// globo e anelli di Saturno, lune), che sull'altra immagine si ricalcolano. Restano fuori le
+/// maschere disegnate e le pennellate, legate ai pixel di questa; ritaglio e rotazione non
+/// fanno parte delle impostazioni. Lo spostamento dei canali lo rimisura [`pasted`].
+pub fn copyable(p: &Pipeline) -> (Pipeline, LeftBehind) {
+    let mut out = p.clone();
+    let mut left = LeftBehind { drawn_masks: 0, strokes: out.dering.params.strokes.len() };
+    out.dering.params.strokes.clear();
+    out.layers.retain_mut(|l| {
+        if matches!(l.mask.shape, crate::mask::MaskShape::Auto(_)) {
+            left.strokes += l.mask.strokes.len();
+            l.mask.strokes.clear();
+            true
+        } else {
+            left.drawn_masks += 1;
+            false
+        }
+    });
+    (out, left)
+}
+
+/// Le impostazioni copiate ([`copyable`]) pronte per l'immagine con `analysis`: lo spostamento
+/// dei canali R e B (dispersione dell'atmosfera, diverso per ogni ripresa) è quello misurato
+/// su di lei; acceso o spento resta come nelle impostazioni copiate.
+pub fn pasted(copied: &Pipeline, analysis: &Analysis) -> Pipeline {
+    let mut p = copied.clone();
+    p.align.params = analysis.rgb_shift.unwrap_or_default();
+    p
+}
+
 /// Il primo nome libero `stem{suffix}.ext` (poi `-2`, `-3`…) in `dir`, saltando quelli che
 /// `taken` dichiara occupati.
 pub fn free_name_where(dir: &Path, stem: &str, suffix: &str, extension: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
@@ -359,5 +405,31 @@ mod tests {
         p.add_layer("cielo", crate::mask::MaskSpec::new(crate::mask::MaskShape::Auto(crate::mask::AutoRegion::Background), 2.0));
         assert!(without_masks(&p).layers.is_empty());
         assert_eq!(without_masks(&p).wavelet, p.wavelet);
+    }
+    #[test]
+    fn copied_settings_keep_the_automatic_masks_and_leave_the_drawn_ones() {
+        use crate::mask::{AutoRegion, MaskShape, MaskSpec, Stroke};
+        let stroke = || Stroke { points: vec![[3.0, 4.0]], radius: 2.0, hardness: 0.5, erase: false };
+        let mut p = Pipeline::default();
+        p.wavelet.params.amplify = 1.7;
+        p.align.enabled = true;
+        p.align.params.red = [1.5, -0.5];
+        p.dering.params.strokes.push(stroke());
+        p.add_layer("cielo", MaskSpec::new(MaskShape::Auto(AutoRegion::Background), 2.0));
+        p.layers[0].mask.strokes.push(stroke());
+        p.add_layer("ovale", MaskSpec::new(MaskShape::Ellipse { cx: 5.0, cy: 5.0, rx: 3.0, ry: 2.0, angle: 0.0 }, 1.0));
+        p.add_layer("pennello", MaskSpec::new(MaskShape::Empty, 1.0));
+        let (copied, left) = copyable(&p);
+        assert_eq!(left, LeftBehind { drawn_masks: 2, strokes: 2 });
+        assert_eq!(copied.layers.len(), 1);
+        assert_eq!(copied.layers[0].name, "cielo");
+        assert!(copied.layers[0].mask.strokes.is_empty() && copied.dering.params.strokes.is_empty());
+        assert_eq!(copied.wavelet, p.wavelet);
+        // On another image the channels' shift is that image's own; the switch stays.
+        let other = Opened::new(Path::new("nowhere/other.tif"), planet(), &Setup::default(), None);
+        let onto = pasted(&copied, &other.analysis);
+        assert!(onto.align.enabled);
+        assert_eq!(onto.align.params, other.analysis.rgb_shift.unwrap_or_default());
+        assert!(copyable(&Pipeline::default()).1.is_empty());
     }
 }

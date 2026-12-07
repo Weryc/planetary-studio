@@ -599,7 +599,7 @@ pub struct PlanetMap {
     /// Periodo di rotazione usato, ore (per [`PlanetMap::turn_for_hours`]).
     pub period_hours: f64,
     /// La longitudine (gradi) del meridiano centrale all'istante di riferimento, nel sistema
-    /// del pianeta (Giove: Sistema II), quando l'ora è nota.
+    /// delle mappe (Giove: Sistema II; Saturno: III), quando l'ora è nota.
     pub central_longitude: Option<f64>,
     /// L'istante di riferimento.
     pub moment: Option<Moment>,
@@ -621,10 +621,23 @@ pub struct GlobeView {
     pub turn_deg: f64,
     /// Riapplica la luce delle riprese (bordo, fase); altrimenti il dettaglio puro.
     pub lit: bool,
-    /// Le longitudini mai viste prendono la media della loro latitudine (altrimenti il fondo).
-    pub fill_unseen: bool,
+    /// Che cosa mostrare dove la mappa non ha visto la superficie.
+    pub unseen: Unseen,
     /// Il valore del cielo.
     pub background: f32,
+}
+
+/// Le parti del globo che nessuna ripresa ha visto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Unseen {
+    /// Il fondo (cielo).
+    Background,
+    /// La media della loro latitudine (le bande continuano).
+    #[default]
+    Zonal,
+    /// La media della latitudine, più scura, con un passaggio largo dal visto al non visto:
+    /// si capisce che lì la mappa non sa, senza un bordo netto.
+    Faded,
 }
 
 impl PlanetMap {
@@ -693,6 +706,12 @@ impl PlanetMap {
         // The map is in the captures' own frame (α grows the way the surface moves on them).
         let turn_rad = view.turn_deg.to_radians();
         let nc = self.channels.len();
+        // Where the map is trusted fully: a sliver at the edge of what was seen, or (faded) the
+        // part seen well, about 50° from the captures' central meridians.
+        let full = match view.unseen {
+            Unseen::Faded => 0.4 * self.coverage.iter().copied().fold(0.0f32, f32::max).max(1e-6),
+            _ => 0.05,
+        };
         let mut out = vec![view.background; w * h * nc];
         out.par_chunks_mut(w * nc).enumerate().for_each(|(j, row)| {
             for i in 0..w {
@@ -711,8 +730,13 @@ impl PlanetMap {
                 let row_index = self.row_of(lat).round().clamp(0.0, (self.height - 1) as f64) as usize;
                 for c in 0..nc {
                     let (value, cov) = self.sample(c, alpha, lat);
-                    let t = (cov / 0.05).min(1.0);
-                    let fill = if view.fill_unseen { self.zonal[c][row_index] } else { 0.0 };
+                    let t = (cov / full).clamp(0.0, 1.0);
+                    let t = t * t * (3.0 - 2.0 * t);
+                    let fill = match view.unseen {
+                        Unseen::Background => 0.0,
+                        Unseen::Zonal => self.zonal[c][row_index],
+                        Unseen::Faded => 0.55 * self.zonal[c][row_index],
+                    };
                     let mut x = t * value + (1.0 - t) * fill;
                     x *= if view.lit { self.shading.at(c, mu, u, v) } else { self.shading.level(c) };
                     row[i * nc + c] = edge * x + (1.0 - edge) * view.background;

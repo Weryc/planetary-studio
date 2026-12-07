@@ -484,7 +484,9 @@ impl IdentifyState {
             });
         };
         let full = ui.available_width();
-        field(ui, tl("Titolo (in grande)"), &mut opt.title, tl("Giove, 5 luglio 2019"), full);
+        // The example title names the subject on screen (not always Jupiter).
+        let example = tr!("{}, 5 luglio 2019", "{}, 5 July 2019", body.label());
+        field(ui, tl("Titolo (in grande)"), &mut opt.title, &example, full);
         let half = (full - 10.0) / 2.0;
         let use_profile = opt.use_profile;
         ui.horizontal(|ui| {

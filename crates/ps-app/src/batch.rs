@@ -19,8 +19,11 @@ use std::sync::mpsc::{Receiver, channel};
 pub enum Mode {
     /// The pre-processed settings, worked out for each image.
     Preprocessed,
-    /// The settings of the image open now (its mask layers and strokes stay out: they belong to it).
+    /// The settings of the image open now, as «Copia impostazioni» takes them
+    /// (`develop::copyable`: drawn masks and strokes stay out, they belong to it).
     Current,
+    /// The settings copied with «Copia impostazioni», from another image.
+    Copied,
 }
 
 pub struct Job {
@@ -36,6 +39,7 @@ pub struct Job {
     pub strength: AutoStrength,
     pub scales: ScaleMode,
     pub setup: Setup,
+    /// What `Current` or `Copied` apply, already through `develop::copyable`.
     pub current: Pipeline,
 }
 
@@ -66,21 +70,25 @@ pub use ps_core::develop::free_name;
 fn process(path: &Path, job: &Job, cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
     let image = ps_io::load(path).map_err(|e| e.to_string())?;
     let opened = Opened::new(path, image, &job.setup, None);
-    let pipeline = match job.mode {
-        Mode::Preprocessed => opened.preprocessed(job.strength, job.scales),
-        Mode::Current => develop::without_masks(&job.current),
+    let stop = || cancel.load(Ordering::Relaxed);
+    let made = match job.mode {
+        Mode::Preprocessed => develop::run(Arc::clone(&opened.image), &opened.preprocessed(job.strength, job.scales), None, &stop).map(|out| out.image),
+        // As `ps-cli process --settings`: modules that make no sense for this image are left
+        // off, the subject's references and the time are its own; the channels' shift is measured on it.
+        Mode::Current | Mode::Copied => {
+            let settings = develop::Settings::Fixed(Box::new(develop::pasted(&job.current, &opened.analysis)));
+            develop::develop(&opened, &settings, None, &stop).map(|out| out.image)
+        }
     };
-    let Opened { image, capture, setup, .. } = opened;
-    let Some(out) = develop::run(image, &pipeline, None, &|| cancel.load(Ordering::Relaxed)) else {
-        return Ok(None);
-    };
-    let shot = Shot { capture: &capture, setup: &setup, chosen_time: None, chosen_body: None, mono: out.image.is_mono() };
+    let Some(image) = made else { return Ok(None) };
+    let Opened { capture, setup, .. } = opened;
+    let shot = Shot { capture: &capture, setup: &setup, chosen_time: None, chosen_body: None, mono: image.is_mono() };
     let target = match shot.winjupos_name(&job.observer).filter(|_| job.winjupos) {
         Some(name) => free_name(&job.dir, &name, "", &job.extension),
         None => free_name(&job.dir, path.file_stem().and_then(|s| s.to_str()).unwrap_or("image"), &job.suffix, &job.extension),
     };
     let options = ps_io::SaveOptions { float_tiff: job.float_tiff, metadata: Some(shot.metadata(&job.observer)) };
-    ps_io::save_with(&target, &out.image, &options).map_err(|e| e.to_string())?;
+    ps_io::save_with(&target, &image, &options).map_err(|e| e.to_string())?;
     Ok(Some(target))
 }
 
@@ -139,5 +147,65 @@ impl Run {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk() -> ps_core::Image {
+        let side = 120;
+        let plane: Vec<f32> = (0..side * side)
+            .map(|i| {
+                let (x, y) = ((i % side) as f32 - 60.0, (i / side) as f32 - 60.0);
+                if x.hypot(y) < 40.0 { 0.5 + 0.1 * (y * 0.4).sin() } else { 0.02 }
+            })
+            .collect();
+        ps_core::Image::new(side, side, vec![plane.clone(), plane.iter().map(|v| v * 0.9).collect(), plane.iter().map(|v| v * 0.8).collect()], 16)
+    }
+
+    /// «Applica a…» with copied settings: every file is processed with them and saved.
+    #[test]
+    fn copied_settings_are_applied_to_the_chosen_files() {
+        let dir = std::env::temp_dir().join(format!("ps-apply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = ["a.tif", "b.tif"].iter().map(|n| dir.join(n)).collect();
+        for f in &files {
+            ps_io::save(f, &disk()).unwrap();
+        }
+        let mut settings = Pipeline::default();
+        settings.tone.params.current.white = 0.5;
+        let (copied, _) = develop::copyable(&settings);
+        let job = Job {
+            files: files.clone(),
+            dir: dir.join("elaborate"),
+            extension: "tif".into(),
+            suffix: "_ps".into(),
+            float_tiff: false,
+            winjupos: false,
+            observer: String::new(),
+            mode: Mode::Copied,
+            strength: AutoStrength::Normal,
+            scales: develop::DEFAULT_SCALES,
+            setup: Setup::default(),
+            current: copied,
+        };
+        std::fs::create_dir_all(&job.dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut run = Run::start(&ctx, job);
+        let start = std::time::Instant::now();
+        while !run.finished && start.elapsed().as_secs() < 120 {
+            run.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(run.failed.is_empty(), "{:?}", run.failed);
+        assert_eq!(run.done, 2);
+        let out = ps_io::load(&dir.join("elaborate").join("a_ps.tif")).unwrap();
+        // The levels' white point at 0.5 lifts the disk.
+        let source = disk();
+        let centre = 60 * 120 + 60;
+        assert!(out.channels()[0][centre] > source.channels()[0][centre] + 0.1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -60,6 +60,8 @@ pub enum Tool {
 pub struct BrushView {
     /// Radius in image pixels.
     pub radius: f32,
+    /// 1 = hard edge; the soft part is between the inner circle and the outer one.
+    pub hardness: f32,
     pub erase: bool,
 }
 
@@ -125,6 +127,8 @@ pub struct ViewerOutput {
     pub crop_action: Option<CropAction>,
     /// A finished brush stroke (image coordinates).
     pub stroke: Option<Vec<[f32; 2]>>,
+    /// The stroke being painted, while it is (image coordinates).
+    pub painting: Option<Vec<[f32; 2]>>,
     /// Pixel clicked with the picker.
     pub picked: Option<(usize, usize)>,
     /// Box drawn with the probe (image coordinates).
@@ -349,7 +353,10 @@ impl Viewer {
         painter.rect_filled(canvas, 0.0, BG);
 
         if self.fit_pending && canvas.is_positive() {
-            let fit = (canvas.size() / self.image_size).min_elem() * 0.92;
+            // Room is kept for the bars floating over the top and bottom of the image (how it
+            // is shown, the zoom, the crop tools), so they never cover its edges.
+            let room = (canvas.size() - Vec2::new(2.0 * FIT_MARGIN.x, 2.0 * FIT_MARGIN.y)).max(canvas.size() * 0.5);
+            let fit = (room / self.image_size).min_elem();
             self.zoom = fit.clamp(MIN_ZOOM, MAX_ZOOM);
             self.pan = Vec2::ZERO;
             self.fit_pending = false;
@@ -440,6 +447,9 @@ impl Viewer {
                 }
                 None => {}
             }
+        }
+        if matches!(self.drag, Some(Drag::Paint)) && !self.painting.is_empty() && !response.drag_stopped() {
+            output.painting = Some(self.painting.clone());
         }
         if response.drag_stopped() {
             if matches!(self.drag, Some(Drag::Paint)) && !self.painting.is_empty() {
@@ -644,6 +654,10 @@ impl Viewer {
             if let Some(p) = response.hover_pos().or(pointer) {
                 painter.circle_stroke(p, r, Stroke::new(1.5, Color32::BLACK));
                 painter.circle_stroke(p, r, Stroke::new(1.0, colour));
+                // Where the soft edge starts.
+                if b.hardness < 0.95 && r * b.hardness > 3.0 {
+                    painter.circle_stroke(p, r * b.hardness.max(0.05), Stroke::new(1.0, colour.gamma_multiply(0.5)));
+                }
                 painter.circle_filled(p, 1.5, colour);
             }
         }
@@ -661,7 +675,7 @@ impl Viewer {
             let (left, right) = if compare == Compare::Ab { (tl("A · FISSATA"), tl("B · IN MODIFICA")) } else { (tl("PRIMA"), tl("DOPO")) };
             for (text, x, align) in [(left, split_x - 10.0, egui::Align2::RIGHT_TOP), (right, split_x + 10.0, egui::Align2::LEFT_TOP)] {
                 // Below the view bar floating at the top of the canvas.
-                painter.text(pos2(x, canvas.top() + 56.0), align, text, FontId::proportional(10.0), Color32::from_white_alpha(200));
+                painter.text(pos2(x, canvas.top() + 56.0), align, text, FontId::proportional(theme::size::CHART), Color32::from_white_alpha(200));
             }
         }
 
@@ -733,6 +747,9 @@ fn pill(painter: &egui::Painter, pos: Pos2, text: &str, fill: Color32, text_colo
     painter.rect_filled(rect, CornerRadius::same(theme::radius::S), fill);
     painter.galley(rect.min + Vec2::new(6.0, 3.0), galley, text_color);
 }
+
+/// Space left around the fitted image (each side): the floating bars sit in it.
+const FIT_MARGIN: Vec2 = Vec2::new(24.0, 60.0);
 
 /// Floating bar while cropping: orientation tools, straightening, cancel/apply.
 fn crop_bar(ui: &mut egui::Ui, canvas: Rect, straighten: &mut f32) -> Option<CropAction> {

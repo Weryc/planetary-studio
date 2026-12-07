@@ -4,7 +4,9 @@
 //! its turn (from the images and the times), the reference instant. The window shows the
 //! globe found on each capture so it can be checked and corrected (drag to move, the handle on
 //! the equator to resize, the one over the pole to turn), the time of each capture (editable),
-//! the result and the planet's map; then the sum is opened as a normal image.
+//! the result and the planet's map; then the sum is opened as a normal image. From the map,
+//! the cylindrical map can be saved (PNG/TIFF, with a longitude/latitude grid and the central
+//! meridian: [`ps_core::map_sheet`]) and the turning globe opened in the animation window.
 //!
 //! The same window, in its *channels* mode, is "Mono → RGB derotato": monochrome captures
 //! through R, G, B (and L) are each brought to the same instant on the globe
@@ -13,6 +15,7 @@
 //! off the UI thread, then shown reduced), the globe found on each channel can be corrected the
 //! same way, and "Create" opens that very result.
 
+use crate::animation_ui::{SpinInput, SpinMaker};
 use crate::instrument::CaptureState;
 use crate::mono_rgb_ui::{JobItem, MonoJob};
 use crate::theme::{self, ACCENT, TEXT, TEXT_WEAK};
@@ -23,7 +26,9 @@ use ps_core::Image;
 use ps_core::capture::{Body, Moment};
 use ps_core::derotation::Globe;
 use ps_core::derotation::auto::{self, Capture, Prepared, Reference, Settings, Solution, TurnSource};
-use ps_core::globe::{Projection, point};
+use ps_core::animation::Spin;
+use ps_core::globe::{PlanetMap, Projection, point};
+use ps_core::map_sheet::{self, SheetOptions};
 use ps_core::monocolor::{self, Input, Options, Role};
 use ps_core::tr;
 use std::path::PathBuf;
@@ -36,6 +41,53 @@ pub enum DerotationOutcome {
     Create(Box<StackJob>),
     /// Open the colour image made from the channels (already computed for the preview).
     Channels(Box<MonoJob>),
+    /// Open the turning globe in the animation window (the window stays open).
+    Spin(SpinMaker),
+}
+
+/// What the planet's map is drawn from: the captures solved (summing mode), or the colour image
+/// as a single capture (channels mode).
+#[derive(Clone)]
+struct MapSource {
+    images: Vec<Arc<Image>>,
+    times: Vec<Option<Moment>>,
+    prepared: Arc<Vec<Prepared>>,
+    solution: Solution,
+    clip: Option<f32>,
+    /// The derotated image, when it is already there (channels mode).
+    sum: Option<Arc<Image>>,
+    body: Body,
+    path: PathBuf,
+}
+
+impl MapSource {
+    fn captures(&self) -> Vec<Capture<'_>> {
+        self.images.iter().zip(&self.times).zip(&self.solution.frames).map(|((image, time), f)| Capture { image, time: *time, globe: Some(f.globe) }).collect()
+    }
+
+    fn grid(&self) -> Globe {
+        self.solution.frames[self.solution.grid].globe
+    }
+
+    /// The map `width` pixels wide.
+    fn map(&self, width: usize) -> Option<PlanetMap> {
+        auto::planet_map(&self.captures(), &self.prepared, &self.solution, width)
+    }
+
+    /// The map wide enough for the planet's size in the captures.
+    fn full_map(&self) -> Option<PlanetMap> {
+        self.map(Spin::map_width(self.grid().radius))
+    }
+
+    /// The turning globe's material: the map at full size and the derotated sum.
+    fn spin_input(&self) -> Option<SpinInput> {
+        let map = Arc::new(self.full_map()?);
+        let sum = match &self.sum {
+            Some(s) => Arc::clone(s),
+            None => Arc::new(auto::render(&self.captures(), &self.prepared, &self.solution, 1.0, self.clip)?),
+        };
+        Some(SpinInput { map, sum, globe: self.grid(), body: self.body, source: Some(self.path.clone()) })
+    }
 }
 
 /// What the opened sum came from (for its title, its name and its capture time).
@@ -115,7 +167,8 @@ enum Grip {
 enum Job {
     Progress(String),
     Loaded { items: Vec<LoadedItem>, body: Option<Body> },
-    Solved { generation: u64, key: String, prepared: Arc<Vec<Prepared>>, result: Result<(Solution, Image, Option<Image>), String>, channels: Option<Box<MonoJob>> },
+    Solved { generation: u64, key: String, prepared: Arc<Vec<Prepared>>, result: Result<(Solution, Image, Option<PlanetMap>), String>, channels: Option<Box<MonoJob>>, composite: Option<Box<MapSource>> },
+    MapSaved(Result<String, String>),
 }
 
 struct LoadedItem {
@@ -159,7 +212,16 @@ pub struct DerotationEditor {
     solution: Option<(Vec<usize>, Solution)>,
     error: Option<String>,
     preview: Option<TextureHandle>,
-    map: Option<TextureHandle>,
+    /// The planet's map of the preview, and the sheet drawn from it (with the options it was
+    /// drawn with).
+    planet_map: Option<Arc<PlanetMap>>,
+    map: Option<(SheetOptions, TextureHandle)>,
+    sheet: SheetOptions,
+    /// Channels mode: the colour image as a single capture, for its map.
+    composite: Option<Box<MapSource>>,
+    /// Saving the map: running, then how it went.
+    saving: bool,
+    map_message: Option<(bool, String)>,
     drag: Option<(Grip, Globe)>,
 }
 
@@ -191,7 +253,12 @@ impl Default for DerotationEditor {
             solution: None,
             error: None,
             preview: None,
+            planet_map: None,
             map: None,
+            sheet: SheetOptions::default(),
+            composite: None,
+            saving: false,
+            map_message: None,
             drag: None,
         }
     }
@@ -373,31 +440,80 @@ impl DerotationEditor {
                     self.busy = None;
                     self.dirty = true;
                 }
-                Job::Solved { generation, key, prepared, result, channels } => {
+                Job::MapSaved(result) => {
+                    self.saving = false;
+                    self.map_message = Some(match result {
+                        Ok(text) => (true, text),
+                        Err(e) => (false, e),
+                    });
+                }
+                Job::Solved { generation, key, prepared, result, channels, composite } => {
                     self.running = false;
                     self.prepared = Some((key, prepared));
                     if generation != self.generation {
                         continue;
                     }
                     self.channel_job = channels;
+                    self.composite = composite;
                     match result {
                         Ok((solution, preview, map)) => {
                             let used = self.usable();
                             self.error = None;
                             let pixels = ColorImage::from_rgba_unmultiplied([preview.width(), preview.height()], &preview.to_rgba8());
                             self.preview = Some(ctx.load_texture("derotation-preview", pixels, egui::TextureOptions::LINEAR));
-                            self.map = map.map(|m| ctx.load_texture("derotation-map", thumbnail(&m, 1024), egui::TextureOptions::LINEAR));
+                            self.planet_map = map.map(Arc::new);
+                            self.map = None;
                             self.solution = Some((used, solution));
                         }
                         Err(e) => {
                             self.error = Some(e);
                             self.solution = None;
                             self.preview = None;
+                            self.planet_map = None;
+                            self.map = None;
                         }
                     }
                 }
             }
         }
+    }
+
+    /// What the map is drawn from, as set now (once solved).
+    fn map_source(&self) -> Option<MapSource> {
+        if self.channels {
+            let (used, _) = self.solution.as_ref()?;
+            return self.composite.as_deref().filter(|_| *used == self.usable()).cloned();
+        }
+        let job = self.job()?;
+        Some(MapSource { images: job.images, times: job.times, prepared: job.prepared, solution: job.solution, clip: job.clip, sum: None, body: self.body, path: job.path })
+    }
+
+    /// Ask where, then draw the map at full size and save it, off the UI thread.
+    fn save_map(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.map_source() else { return };
+        let stem = source.path.file_stem().and_then(|s| s.to_str()).unwrap_or("mappa").to_string();
+        let mut dialog = crate::dialog::FileDialog::new()
+            .set_title(tr!("Salva la mappa", "Save the map"))
+            .add_filter("PNG", &["png"])
+            .add_filter("TIFF", &["tif", "tiff"])
+            .set_file_name(format!("{stem}_{}.png", tr!("mappa", "map")));
+        if let Some(dir) = source.path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else { return };
+        let (tx, ctx, sheet, body) = (self.tx.clone(), ctx.clone(), self.sheet, self.body);
+        self.saving = true;
+        self.map_message = None;
+        std::thread::spawn(move || {
+            let result = source.full_map().ok_or_else(|| tr!("La mappa non si è potuta disegnare.", "The map could not be drawn.")).and_then(|map| {
+                let img = map_sheet::sheet(&map, body, &sheet);
+                ps_io::save(&path, &img).map_err(|e| e.to_string())?;
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+                Ok(tr!("Mappa salvata: {name} ({}×{})", "Map saved: {name} ({}×{})", img.width(), img.height()))
+            });
+            tx.send(Job::MapSaved(result)).ok();
+            ctx.request_repaint();
+        });
     }
 
     /// The enabled captures that can be summed.
@@ -506,22 +622,25 @@ impl DerotationEditor {
         self.running = true;
         let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
         let total = job.items.len();
+        let body = self.body;
         std::thread::spawn(move || {
             tx.send(Job::Progress(tr!("Derotazione di {total} canali…", "Derotating {total} channels…"))).ok();
             ctx.request_repaint();
-            let (result, channels) = match job.run() {
+            let (result, channels, composite) = match job.run() {
                 Ok(out) => match out.solution.clone() {
                     Some(solution) => {
                         let f = out.image.width().max(out.image.height()).div_ceil(720).max(1);
                         let preview = if f > 1 { out.image.downscaled(f) } else { out.image.clone() };
+                        let composite = composite_source(&out.image, &solution, body, &job.path);
+                        let map = composite.as_ref().and_then(|c| c.map(1024));
                         let done = MonoJob { done: Some(Arc::new(out)), ..job };
-                        (Ok((solution, preview, None)), Some(Box::new(done)))
+                        (Ok((solution, preview, map)), Some(Box::new(done)), composite.map(Box::new))
                     }
-                    None => (Err(monocolor::Error::Empty.message()), None),
+                    None => (Err(monocolor::Error::Empty.message()), None, None),
                 },
-                Err(e) => (Err(e.message()), None),
+                Err(e) => (Err(e.message()), None, None),
             };
-            tx.send(Job::Solved { generation, key: String::new(), prepared: Arc::new(Vec::new()), result, channels }).ok();
+            tx.send(Job::Solved { generation, key: String::new(), prepared: Arc::new(Vec::new()), result, channels, composite }).ok();
             ctx.request_repaint();
         });
     }
@@ -564,7 +683,7 @@ impl DerotationEditor {
                         let grid = &images[solution.grid];
                         let scale = (720.0 / grid.width().max(grid.height()) as f32).min(1.0);
                         let preview = auto::render(&caps, &p, &solution, scale, settings.clip).ok_or_else(|| tr!("Nessuna ripresa da sommare", "No captures to sum"))?;
-                        let map = auto::planet_map(&caps, &p, &solution, 1024).map(|m| m.to_image(true));
+                        let map = auto::planet_map(&caps, &p, &solution, 1024);
                         Ok((solution, preview, map))
                     });
                     (p, result)
@@ -574,7 +693,7 @@ impl DerotationEditor {
             if debug {
                 eprintln!("derotation refresh {generation}: {:.1} s", t0.elapsed().as_secs_f32());
             }
-            tx.send(Job::Solved { generation, key, prepared, result, channels: None }).ok();
+            tx.send(Job::Solved { generation, key, prepared, result, channels: None, composite: None }).ok();
             ctx.request_repaint();
         });
     }
@@ -603,7 +722,11 @@ impl DerotationEditor {
                 egui::Panel::right("derotation-side").resizable(false).exact_size(340.0).frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 12, ..Default::default() })).show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| outcome = self.side(ui));
                 });
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui));
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    if let Some(o) = self.canvas(ui) {
+                        outcome = Some(o);
+                    }
+                });
             });
         self.open &= open;
         outcome
@@ -811,7 +934,7 @@ impl DerotationEditor {
                 }
             }
         }
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
             ui.label(RichText::new(tr!("Verso di rotazione", "Turning direction")).size(theme::size::SMALL));
             let (auto_label, normal, mirrored) = (tr!("Automatico", "Automatic"), tr!("Normale", "Normal"), tr!("Specchiato", "Mirrored"));
             let options = [(None, None, auto_label.as_str()), (Some(false), None, normal.as_str()), (Some(true), None, mirrored.as_str())];
@@ -926,13 +1049,20 @@ impl DerotationEditor {
         }
     }
 
-    fn canvas(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+    fn canvas(&mut self, ui: &mut egui::Ui) -> Option<DerotationOutcome> {
+        let mut outcome = None;
+        // Keep the toolbar and the canvas inside the space the central panel was given:
+        // a wide toolbar row would otherwise grow the panel over the side column.
+        let width = ui.available_width();
+        ui.set_max_width(width);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(width);
             let (a, b, c) = (tr!("Ripresa", "Capture"), tr!("Risultato", "Result"), tr!("Mappa", "Map"));
             let options = [(View::Capture, Some(ICON_IMAGE), a.as_str()), (View::Result, Some(ICON_AUTORENEW), b.as_str()), (View::Map, Some(ICON_PUBLIC), c.as_str())];
-            // A colour image from channels has no map of its own.
-            let shown = if self.channels { &options[..2] } else { &options[..] };
-            crate::widgets::segmented(ui, &mut self.view, shown);
+            crate::widgets::segmented(ui, &mut self.view, &options);
+            if self.view == View::Map && self.planet_map.is_some() {
+                outcome = self.map_tools(ui);
+            }
             if self.view == View::Capture && !self.items.is_empty() {
                 if ui.small_button(ICON_CHEVRON_LEFT.codepoint).clicked() {
                     self.selected = (self.selected + self.items.len() - 1) % self.items.len();
@@ -943,7 +1073,10 @@ impl DerotationEditor {
                 ui.add(egui::Label::new(RichText::new(tr!("Trascina: il globo lo sposta, il punto sull'equatore cambia il raggio, quello sul polo lo ruota", "Drag: the globe moves it, the dot on the equator sets the radius, the one on the pole turns it")).size(theme::size::SMALL).color(TEXT_WEAK)).truncate());
             }
         });
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        if self.view == View::Map {
+            self.ensure_sheet(ui.ctx());
+        }
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ui.available_height()), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 8.0, theme::BG);
         let placeholder = |text: String| painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), TEXT_WEAK);
@@ -969,26 +1102,34 @@ impl DerotationEditor {
                 }
             },
             View::Map => match &self.map {
-                Some(texture) => {
+                Some((_, texture)) => {
                     let size = texture.size_vec2();
-                    let fit = ((rect.width() - 24.0) / size.x).min((rect.height() - 24.0) / size.y);
-                    let shown = Rect::from_center_size(rect.center(), size * fit);
+                    let fit = ((rect.width() - 24.0) / size.x).min((rect.height() - 40.0) / size.y);
+                    let shown = Rect::from_center_size(rect.center() - Vec2::new(0.0, 8.0), size * fit);
                     painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    painter.text(shown.center_bottom() + Vec2::new(0.0, 4.0), egui::Align2::CENTER_TOP, tr!("Mappa cilindrica: al centro il meridiano centrale all'istante di riferimento; le longitudini non viste hanno la media della loro latitudine.", "Cylindrical map: the central meridian at the reference instant in the middle; unseen longitudes take the mean of their latitude."), egui::FontId::proportional(11.0), TEXT_WEAK);
+                    let (text, colour) = match (&self.map_message, self.saving) {
+                        (_, true) => (tr!("Salvataggio della mappa…", "Saving the map…"), TEXT_WEAK),
+                        (Some((ok, text)), _) => (text.clone(), if *ok { TEXT } else { theme::DANGER }),
+                        _ => (
+                            tr!("Mappa cilindrica centrata sul meridiano centrale all'istante di riferimento; le longitudini crescono verso sinistra, come sul disco.", "Cylindrical map centred on the central meridian at the reference instant; longitudes grow to the left, as on the disk."),
+                            TEXT_WEAK,
+                        ),
+                    };
+                    painter.text(shown.center_bottom() + Vec2::new(0.0, 4.0), egui::Align2::CENTER_TOP, text, egui::FontId::proportional(11.0), colour);
                 }
                 None => {
-                    placeholder(tr!("Nessuna mappa", "No map"));
+                    placeholder(if self.busy.is_some() || self.running || self.dirty { tr!("Preparazione della mappa…", "Preparing the map…") } else { tr!("Nessuna mappa", "No map") });
                 }
             },
             View::Capture => {
                 let i = self.selected.min(self.items.len().saturating_sub(1));
                 let Some(item) = self.items.get(i) else {
                     placeholder(tr!("Nessuna ripresa", "No captures"));
-                    return;
+                    return outcome;
                 };
                 let (Some(texture), Some(img)) = (&item.thumb, &item.image) else {
                     placeholder(item.error.clone().unwrap_or_default());
-                    return;
+                    return outcome;
                 };
                 let (w, h) = (img.width() as f32, img.height() as f32);
                 let fit = ((rect.width() - 24.0) / w).min((rect.height() - 24.0) / h);
@@ -996,12 +1137,48 @@ impl DerotationEditor {
                 painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 let Some(globe) = self.shown_globe(i) else {
                     placeholder(if self.running || self.dirty { tr!("Ricerca del globo…", "Finding the globe…") } else { tr!("Globo non trovato", "Globe not found") });
-                    return;
+                    return outcome;
                 };
                 self.overlay(&painter, shown.min, fit, globe, true);
                 self.drag_globe(&response, shown.min, fit, globe, i);
             }
         }
+        outcome
+    }
+
+    /// The sheet of the map as set (grid, fill), drawn again when they change.
+    fn ensure_sheet(&mut self, ctx: &egui::Context) {
+        let Some(map) = &self.planet_map else {
+            self.map = None;
+            return;
+        };
+        if self.map.as_ref().is_some_and(|(o, _)| *o == self.sheet) {
+            return;
+        }
+        let img = map_sheet::sheet(map, self.body, &self.sheet);
+        let texture = ctx.load_texture("derotation-map", thumbnail(&img, 1400), egui::TextureOptions::LINEAR);
+        self.map = Some((self.sheet, texture));
+    }
+
+    /// Above the map: grid, fill, save, turning globe.
+    fn map_tools(&mut self, ui: &mut egui::Ui) -> Option<DerotationOutcome> {
+        ui.separator();
+        ui.checkbox(&mut self.sheet.grid, tr!("Griglia e MC", "Grid and CM")).on_hover_text(tr!(
+            "Griglia di 30° in longitudine e latitudine, longitudini scritte, meridiano centrale tratteggiato e in testa l'istante e il meridiano centrale (Giove: Sistemi II, I e III)",
+            "30° grid in longitude and latitude, longitudes written, the central meridian dashed and on top the instant and the central meridian (Jupiter: Systems II, I and III)"
+        ));
+        ui.checkbox(&mut self.sheet.fill_unseen, tr!("Riempi il non visto", "Fill the unseen")).on_hover_text(tr!("Le longitudini che nessuna ripresa ha visto prendono la media della loro latitudine; altrimenti restano nere", "Longitudes no capture saw take their latitude's mean; otherwise they stay black"));
+        let ready = !self.saving && self.busy.is_none() && !self.running && !self.dirty;
+        if ui.add_enabled(ready, egui::Button::new((ICON_SAVE.rich_text(), tr!("Salva mappa…", "Save map…")))).on_hover_text(tr!("PNG o TIFF a 16 bit, alla risoluzione delle riprese", "16-bit PNG or TIFF, at the captures' resolution")).clicked() {
+            self.save_map(ui.ctx());
+        }
+        let spin = egui::Button::new((ICON_360.rich_text(), tr!("Globo che ruota…", "Turning globe…")));
+        if ui.add_enabled(ready, spin).on_hover_text(tr!("Il pianeta della mappa che gira, da salvare come GIF o MP4", "The map's planet turning, to save as a GIF or MP4")).clicked()
+            && let Some(source) = self.map_source()
+        {
+            return Some(DerotationOutcome::Spin(Box::new(move || source.spin_input())));
+        }
+        None
     }
 
     fn projection(&self) -> Projection {
@@ -1113,4 +1290,17 @@ fn role_picker(ui: &mut egui::Ui, i: usize, role: &mut Option<Role>) -> bool {
         }
     });
     *role != before
+}
+
+/// The colour image of the channels as a single capture, for its map and its turning globe.
+fn composite_source(image: &Image, solution: &Solution, body: Body, path: &std::path::Path) -> Option<MapSource> {
+    let image = Arc::new(image.clone());
+    let globe = solution.frames.get(solution.grid)?.globe;
+    let mut settings = Settings::new(body);
+    settings.mirrored = Some(solution.params.mirrored);
+    settings.weigh_sharpness = false;
+    let caps = [Capture { image: &image, time: solution.moment, globe: Some(globe) }];
+    let prepared = auto::prepare_all(&caps, &settings, &|_| {}).ok()?;
+    let single = auto::solve(&caps, &prepared, &settings).ok()?;
+    Some(MapSource { images: vec![Arc::clone(&image)], times: vec![solution.moment], prepared: Arc::new(prepared), solution: single, clip: None, sum: Some(image), body, path: path.to_path_buf() })
 }

@@ -172,3 +172,76 @@ pub fn phase_angle(body: Body, when: &Moment) -> Option<f64> {
     let nb = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
     Some((dot / (na * nb)).clamp(-1.0, 1.0).acos().to_degrees())
 }
+
+/// Un sistema di longitudini di un pianeta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    /// Giove: la zona equatoriale.
+    I,
+    /// Giove: il resto del globo (la Macchia Rossa); quello delle mappe.
+    II,
+    /// Giove, Saturno: la rotazione del campo magnetico (IAU).
+    III,
+}
+
+/// Il meridiano centrale (longitudine ovest del centro del disco) di Marte, Giove o Saturno a
+/// `when`, gradi 0‥360. Modello di rotazione IAU (W = W₀ + Ẇ·d, con il tempo di luce e
+/// ΔT ≈ 69 s); per Giove i Sistemi I e II hanno le costanti classiche. Entro qualche decimo di
+/// grado. `None` per un sistema che il pianeta non ha.
+pub fn central_meridian(body: Body, system: System, when: &Moment) -> Option<f64> {
+    let (w0, rate) = match (body, system) {
+        (Body::Mars, _) => (176.630, 350.891_982_26),
+        (Body::Jupiter, System::I) => (67.1, 877.900),
+        (Body::Jupiter, System::II) => (43.3, 870.270),
+        (Body::Jupiter, System::III) => (284.95, 870.536),
+        (Body::Saturn, System::III) => (38.90, 810.793_902_4),
+        _ => return None,
+    };
+    let (ra, dec) = pole(body)?;
+    let jd = when.julian() + 69.0 / 86_400.0;
+    let d = geocentric_au(body, jd)?;
+    let eps = 23.439_291_1f64.to_radians();
+    // Planet → Earth on the J2000 equator.
+    let e = [-d[0], -(d[1] * eps.cos() - d[2] * eps.sin()), -(d[1] * eps.sin() + d[2] * eps.cos())];
+    let delta = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
+    let days = jd - 2_451_545.0 - delta * 0.005_775_5;
+    let w = w0 + rate * days;
+    let (ra, dec) = (ra.to_radians(), dec.to_radians());
+    let p = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
+    // The ascending node of the planet's equator on the Earth's, where W is counted from.
+    let q = [-ra.sin(), ra.cos(), 0.0];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let along = dot(e, p);
+    let flat = [e[0] - along * p[0], e[1] - along * p[1], e[2] - along * p[2]];
+    let cross = [q[1] * flat[2] - q[2] * flat[1], q[2] * flat[0] - q[0] * flat[2], q[0] * flat[1] - q[1] * flat[0]];
+    let k = dot(cross, p).atan2(dot(q, flat)).to_degrees();
+    Some((w - k).rem_euclid(360.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The IAU model agrees with Meeus's Jupiter (chapter 43) on Systems I and II, and gives the
+    /// known differences between the systems.
+    #[test]
+    fn central_meridians() {
+        for (y, m, d, h) in [(2019, 7, 5, 22), (2023, 11, 11, 2), (2026, 3, 5, 1)] {
+            let when = Moment { year: y, month: m, day: d, hour: h, minute: 0, second: 0.0 };
+            let (cm1, cm2) = crate::moons::jupiter_central_meridian(&when);
+            let diff = |a: f64, b: f64| ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs();
+            let i = central_meridian(Body::Jupiter, System::I, &when).unwrap();
+            let ii = central_meridian(Body::Jupiter, System::II, &when).unwrap();
+            assert!(diff(i, cm1) < 1.0 && diff(ii, cm2) < 1.0, "{y}: I {i:.2}/{cm1:.2} II {ii:.2}/{cm2:.2}");
+            for body in [Body::Mars, Body::Saturn] {
+                assert!(central_meridian(body, System::III, &when).is_some());
+            }
+        }
+        assert!(central_meridian(Body::Saturn, System::I, &Moment { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0.0 }).is_none());
+        // Mars a day later: about 360° × 24 h / 24.62 h further on (the CM goes back by ~9.7°).
+        let a = Moment { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0.0 };
+        let b = Moment { day: 2, ..a };
+        let step = (central_meridian(Body::Mars, System::II, &b).unwrap() - central_meridian(Body::Mars, System::II, &a).unwrap()).rem_euclid(360.0);
+        assert!((step - 350.9).abs() < 1.0, "{step}");
+    }
+}
