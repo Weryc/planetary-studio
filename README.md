@@ -78,6 +78,12 @@ The Moon has its own networks for sharpening and for noise: edges and rays becom
 
 Open several overlapping panels together: they are aligned (a small rotation or scale difference included), brought to the same brightness (exposure, vignetting, sky veil) and blended along the seams, preferring the sharper panel where they overlap. The window guides you in three steps and tells you why a panel does not join.
 
+### Which stack is the best?
+
+![Seven lunar stacks ranked by sharpness](docs/screenshots/best-stack.png)
+
+Drop the stacks of one evening, or pick a folder: the app measures each one and ranks them from the sharpest, with a 0–1 score, the time and a thumbnail. Differences under 0.03 do not count. A click opens the one you choose. Above: seven captures of the Moon from 29 August 2026.
+
 ## All the features
 
 **Processing**
@@ -85,7 +91,7 @@ Open several overlapping panels together: they are aligned (a small rotation or 
 - **Smart noise reduction** (a U-Net trained on simulated stacks with photon noise, correlated grain and sky pedestal).
 - **Deconvolution**, Richardson–Lucy and Wiener, with the PSF measured on the image or from a star, and ringing protection.
 - **Wavelets** (starlet with free scales), **contrast**, **levels and curves** per channel.
-- **Anti-halo brush**: paint over a dark ring and it is measured and lifted.
+- **Dering brush**: paint over the dark ring and it disappears where you pass; the sky, the limb and the broad bands stay as they are. Masks use the same brush bar.
 - **RGB alignment** when atmospheric dispersion can be measured, applied only if it makes the edges of the three channels coincide better.
 - **Photometric colour** for Jupiter, Saturn and Mars; false colour for the Sun.
 - **Solar disk + prominences**: the limb is found automatically (even when the Sun runs off the frame) and the faint prominences get a tone of their own, with a seamless transition and an optional inverted disk.
@@ -93,9 +99,9 @@ Open several overlapping panels together: they are aligned (a small rotation or 
 - **Automatic pre-processing** on opening, if you want it.
 
 **Several captures together**
-- **Jupiter and Saturn derotation**: several captures are brought to the same instant using the planet's rotation and summed. A window shows the editable globe, the hours, the result and the cylindrical map of the planet.
+- **Derotation of Jupiter, Saturn and Mars**: several captures, in colour or mono, are brought to the same instant using the planet's rotation and summed. A window shows the editable globe, the hours and the result; the cylindrical map of the planet can be saved, or turned into a rotating globe.
 - **Mono → RGB and LRGB**, classic or derotated.
-- **Animation**: smooth GIF and MP4 from a few captures, with interpolation between frames.
+- **Animation**: smooth GIF and MP4 from a few captures: between one capture and the next the planet really turns.
 - **Mosaics** of the Moon and the Sun.
 - **Process a batch**: a whole folder in the background, with progress and a Stop button.
 - **Which stack is the best?**: several stacks of one evening ranked by sharpness (fine detail above the noise, whatever the brightness; for Jupiter, Saturn and Mars the derotation's own measure), with a 0–1 score, a thumbnail and the time. A click opens the one chosen. Stacks with the planet at another size are left out of the comparison.
@@ -113,6 +119,7 @@ Open several overlapping panels together: they are aligned (a small rotation or 
 - **For your archive and WinJUPOS**: FITS, TIFF and PNG files carry the capture time (UT), object, equipment, filter, scale and observer, as far as they are known; optionally the file gets a WinJUPOS-style name (`2026-09-19-2215_4-Mario-RGB`).
 - **GPU acceleration** (Metal, DirectX 12, Vulkan) with automatic fallback to the processor.
 - Optional bridge to **BlurXTerminator** (command-line version).
+- **Help in context**: a **?** beside every card says in one sentence what it is for.
 - Interface in English and Italian.
 
 > Stacking itself is out of scope: Planetary Studio opens images that are already stacked (AutoStakkert!, RegiStax and similar).
@@ -123,11 +130,11 @@ Get the latest version from the **[Releases page](../../releases/latest)**:
 
 | System | File | Notes |
 |---|---|---|
-| macOS, Apple Silicon (M1 and later) | `PlanetaryStudio-1.0.0-macos-apple-silicon.dmg` | Open the DMG and drag *Planetary Studio* to *Applications*. |
-| macOS, Intel | `PlanetaryStudio-1.0.0-macos-intel.dmg` | Same. |
-| macOS, both in one | `PlanetaryStudio-1.0.0-macos-universal.dmg` | Runs natively on either; about twice the size. |
-| Windows 10/11 (64-bit) | `PlanetaryStudio-1.0.0-windows-x64.zip` | Portable: unzip and run, no installation. |
-| Linux (x86_64) | `PlanetaryStudio-1.0.0-linux-x86_64.AppImage` | `chmod +x` it and run it. A `.tar.gz` with the bare binary is there too. Needs a Vulkan-capable graphics driver (Mesa is fine). |
+| macOS, Apple Silicon (M1 and later) | `PlanetaryStudio-1.1.0-macos-apple-silicon.dmg` | Open the DMG and drag *Planetary Studio* to *Applications*. |
+| macOS, Intel | `PlanetaryStudio-1.1.0-macos-intel.dmg` | Same. |
+| macOS, both in one | `PlanetaryStudio-1.1.0-macos-universal.dmg` | Runs natively on either; about twice the size. |
+| Windows 10/11 (64-bit) | `PlanetaryStudio-1.1.0-windows-x64.zip` | Portable: unzip and run, no installation. |
+| Linux (x86_64) | `PlanetaryStudio-1.1.0-linux-x86_64.AppImage` | `chmod +x` it and run it. A `.tar.gz` with the bare binary is there too. Needs a Vulkan-capable graphics driver (Mesa is fine). |
 
 **First launch.** The app is not signed with a paid Apple or Microsoft certificate, so the system warns you the first time:
 

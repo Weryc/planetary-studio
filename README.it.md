@@ -78,6 +78,12 @@ La Luna ha reti proprie per la nitidezza e per il rumore: bordi e raggi diventan
 
 Apri insieme più pannelli sovrapposti: vengono allineati (anche con una piccola rotazione o differenza di scala), portati alla stessa luminosità (esposizione, vignettatura, velo del cielo) e fusi lungo le giunzioni, preferendo il pannello più nitido dove si sovrappongono. La finestra guida in tre passi e dice perché un pannello non si aggancia.
 
+### Qual è lo stack migliore?
+
+![Sette stack lunari ordinati per nitidezza](docs/screenshots/best-stack-it.png)
+
+Trascina gli stack di una sera, oppure scegli una cartella: l'app li misura e li ordina dal più nitido, con un punteggio da 0 a 1, l'ora e una miniatura. Differenze sotto 0,03 non contano. Un clic apre quello scelto. Sopra: sette riprese della Luna del 29 agosto 2026.
+
 ## Tutte le funzioni
 
 **Elaborazione**
@@ -85,7 +91,7 @@ Apri insieme più pannelli sovrapposti: vengono allineati (anche con una piccola
 - **Rumore intelligente** (U-Net addestrata su stack simulati con rumore di fotoni, grana correlata e piedistallo del cielo).
 - **Deconvoluzione** Richardson–Lucy e Wiener, con PSF misurata sull'immagine o da una stella e protezione dagli aloni.
 - **Wavelet** (starlet con scale libere), **contrasto**, **livelli e curve** per canale.
-- **Pennello anti-alone**: si dipinge sopra un anello scuro e viene misurato e sollevato.
+- **Pennello per il dering**: si dipinge sopra l'anello scuro e sparisce dove passi; il cielo, il bordo e le bande larghe restano come sono. Le maschere usano la stessa barra del pennello.
 - **Allineamento RGB** quando si misura la dispersione atmosferica, applicato solo se i bordi dei tre canali coincidono meglio.
 - **Colore fotometrico** per Giove, Saturno e Marte; falsi colori per il Sole.
 - **Disco solare + protuberanze**: il lembo è trovato in automatico (anche se il Sole esce dall'inquadratura) e le protuberanze deboli hanno un tono tutto loro, con un raccordo senza gradino e il disco invertito a scelta.
@@ -93,9 +99,9 @@ Apri insieme più pannelli sovrapposti: vengono allineati (anche con una piccola
 - **Preelaborazione automatica** all'apertura, a scelta.
 
 **Più riprese insieme**
-- **Derotazione di Giove e Saturno**: più riprese vengono portate allo stesso istante in base alla rotazione del pianeta e sommate. Una finestra mostra il globo, modificabile, con le ore, il risultato e la mappa cilindrica del pianeta.
+- **Derotazione di Giove, Saturno e Marte**: più riprese, a colori o mono, vengono portate allo stesso istante in base alla rotazione del pianeta e sommate. Una finestra mostra il globo, modificabile, con le ore e il risultato; la mappa cilindrica del pianeta si può salvare o trasformare in un globo che ruota.
 - **Mono → RGB e LRGB**, in modo classico o derotato.
-- **Animazione**: GIF e MP4 fluidi da poche riprese, con interpolazione fra i fotogrammi.
+- **Animazione**: GIF e MP4 fluidi da poche riprese: fra una ripresa e l'altra il pianeta gira davvero.
 - **Mosaici** di Luna e Sole.
 - **Elabora una serie**: un'intera cartella in secondo piano, con avanzamento e pulsante Interrompi.
 - **Qual è lo stack migliore?**: più stack della stessa sera ordinati per nitidezza (dettaglio fine sopra il rumore, a parità di luminosità; per Giove, Saturno e Marte la stessa misura della derotazione), con punteggio da 0 a 1, miniatura e ora. Un clic apre quello scelto. Gli stack con il pianeta a un'altra grandezza restano fuori dal confronto.
@@ -113,6 +119,7 @@ Apri insieme più pannelli sovrapposti: vengono allineati (anche con una piccola
 - **Per l'archivio e WinJUPOS**: nei file FITS, TIFF e PNG vanno ora della ripresa (UT), oggetto, strumento, filtro, scala e osservatore, per quel che è noto; a scelta il nome prende la forma di WinJUPOS (`2026-09-19-2215_4-Mario-RGB`).
 - **Accelerazione GPU** (Metal, DirectX 12, Vulkan) con ritorno automatico al processore.
 - Ponte facoltativo con **BlurXTerminator** (versione a riga di comando).
+- **Aiuto nel contesto**: un **?** accanto a ogni scheda dice in una frase a cosa serve.
 - Interfaccia in italiano e inglese.
 
 > Lo stacking in sé è fuori dallo scopo: Planetary Studio apre immagini già impilate (AutoStakkert!, RegiStax e simili).
@@ -123,11 +130,11 @@ Prendi l'ultima versione dalla **[pagina delle Release](../../releases/latest)**
 
 | Sistema | File | Note |
 |---|---|---|
-| macOS, Apple Silicon (M1 e successivi) | `PlanetaryStudio-1.0.0-macos-apple-silicon.dmg` | Apri il DMG e trascina *Planetary Studio* in *Applicazioni*. |
-| macOS, Intel | `PlanetaryStudio-1.0.0-macos-intel.dmg` | Uguale. |
-| macOS, entrambi in uno | `PlanetaryStudio-1.0.0-macos-universal.dmg` | Gira in modo nativo su entrambi; pesa circa il doppio. |
-| Windows 10/11 (64 bit) | `PlanetaryStudio-1.0.0-windows-x64.zip` | Portatile: decomprimi e avvia, nessuna installazione. |
-| Linux (x86_64) | `PlanetaryStudio-1.0.0-linux-x86_64.AppImage` | Rendilo eseguibile con `chmod +x` e avvialo. C'è anche un `.tar.gz` con il solo eseguibile. Serve un driver grafico con Vulkan (Mesa va bene). |
+| macOS, Apple Silicon (M1 e successivi) | `PlanetaryStudio-1.1.0-macos-apple-silicon.dmg` | Apri il DMG e trascina *Planetary Studio* in *Applicazioni*. |
+| macOS, Intel | `PlanetaryStudio-1.1.0-macos-intel.dmg` | Uguale. |
+| macOS, entrambi in uno | `PlanetaryStudio-1.1.0-macos-universal.dmg` | Gira in modo nativo su entrambi; pesa circa il doppio. |
+| Windows 10/11 (64 bit) | `PlanetaryStudio-1.1.0-windows-x64.zip` | Portatile: decomprimi e avvia, nessuna installazione. |
+| Linux (x86_64) | `PlanetaryStudio-1.1.0-linux-x86_64.AppImage` | Rendilo eseguibile con `chmod +x` e avvialo. C'è anche un `.tar.gz` con il solo eseguibile. Serve un driver grafico con Vulkan (Mesa va bene). |
 
 **Primo avvio.** L'app non è firmata con un certificato Apple o Microsoft a pagamento, quindi il sistema avvisa la prima volta:
 
