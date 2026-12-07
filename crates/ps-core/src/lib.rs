@@ -45,6 +45,7 @@ pub mod monocolor;
 pub mod mosaic;
 pub mod noise_net;
 mod noise_net_data;
+pub mod map_sheet;
 pub mod overlay;
 pub mod photocolor;
 mod photocolor_data;

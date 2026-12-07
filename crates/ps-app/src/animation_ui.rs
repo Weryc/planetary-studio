@@ -85,6 +85,9 @@ pub struct SpinInput {
     pub source: Option<PathBuf>,
 }
 
+/// Prepares the turning globe's material, off the UI thread.
+pub type SpinMaker = Box<dyn FnOnce() -> Option<SpinInput> + Send>;
+
 /// What a sequence is built from (moved to a worker thread).
 #[derive(Clone)]
 enum Job {
@@ -142,6 +145,7 @@ enum Format {
 enum Msg {
     Progress(String),
     Loaded { items: Vec<Item>, body: Option<Body> },
+    SpinReady(Option<SpinInput>),
     Preview { generation: u64, result: Result<PreviewFrames, String>, motion: Option<(String, Arc<Motion>)> },
     Exporting { done: usize, total: usize },
     Exported(Result<String, String>),
@@ -155,7 +159,8 @@ struct PreviewFrames {
 pub struct AnimationEditor {
     pub open: bool,
     items: Vec<Item>,
-    /// The turning globe instead of the captures.
+    /// The turning globe instead of the captures, and its material once ready.
+    spin_mode: bool,
     spin: Option<SpinInput>,
     sweep: Sweep,
     body: Option<Body>,
@@ -199,6 +204,7 @@ impl Default for AnimationEditor {
         Self {
             open: false,
             items: Vec::new(),
+            spin_mode: false,
             spin: None,
             sweep: Sweep::Covered,
             body: None,
@@ -285,10 +291,15 @@ impl AnimationEditor {
         });
     }
 
-    /// Open the window on the turning globe of a derotation's map.
-    pub fn start_spin(&mut self, input: SpinInput) {
-        *self = Self { open: true, body: Some(input.body), spin: Some(input), ffmpeg: video::find_ffmpeg(), seconds: 8.0, ..Default::default() };
-        self.dirty = true;
+    /// Open the window on the turning globe of a derotation's map, prepared by `make`.
+    pub fn start_spin(&mut self, ctx: &egui::Context, make: SpinMaker) {
+        *self = Self { open: true, spin_mode: true, ffmpeg: video::find_ffmpeg(), seconds: 8.0, ..Default::default() };
+        self.busy = Some(tr!("Preparazione del globo…", "Preparing the globe…"));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            tx.send(Msg::SpinReady(make())).ok();
+            ctx.request_repaint();
+        });
     }
 
     fn shots(&self) -> Vec<Shot> {
@@ -319,12 +330,13 @@ impl AnimationEditor {
 
     /// What the preview depends on.
     fn key(&self) -> String {
-        format!("{}|{:?}|{}|{:?}|{}", self.motion_key(), self.options(PREVIEW_FPS, PREVIEW_SIDE), self.label, self.sweep, self.spin.is_some())
+        format!("{}|{:?}|{}|{:?}|{}", self.motion_key(), self.options(PREVIEW_FPS, PREVIEW_SIDE), self.label, self.sweep, self.spin_mode)
     }
 
     /// What to build a sequence from, now.
     fn job(&self) -> Result<Job, String> {
-        if let Some(input) = &self.spin {
+        if self.spin_mode {
+            let input = self.spin.as_ref().ok_or_else(|| tr!("La mappa del pianeta non si è potuta preparare.", "The planet's map could not be prepared."))?;
             return Ok(Job::Spin { input: input.clone(), sweep: self.sweep });
         }
         let shots = self.shots();
@@ -345,6 +357,15 @@ impl AnimationEditor {
                     self.body = body;
                     self.busy = None;
                     self.dirty = true;
+                }
+                Msg::SpinReady(input) => {
+                    self.busy = None;
+                    self.dirty = true;
+                    if input.is_none() {
+                        self.warning = Some(tr!("La mappa del pianeta non si è potuta preparare.", "The planet's map could not be prepared."));
+                    }
+                    self.body = input.as_ref().map(|i| i.body);
+                    self.spin = input;
                 }
                 Msg::Preview { generation, result, motion } => {
                     self.preview_running = false;
@@ -433,7 +454,7 @@ impl AnimationEditor {
             None => self.items.iter().find(|i| i.enabled).map(|i| i.path.clone()),
         };
         let stem = first.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("animazione");
-        let what = if self.spin.is_some() { tr!("globo", "globe") } else { tr!("animazione", "animation") };
+        let what = if self.spin_mode { tr!("globo", "globe") } else { tr!("animazione", "animation") };
         let (ext, name) = match format {
             Format::Gif => ("gif", tr!("GIF animata", "Animated GIF")),
             Format::Mp4 => ("mp4", tr!("Video MP4", "MP4 video")),
@@ -499,7 +520,7 @@ impl AnimationEditor {
         self.receive(ctx);
         self.refresh_preview(ctx);
         let mut open = self.open;
-        let title = if self.spin.is_some() { tr!("Globo che ruota", "Turning globe") } else { tr!("Animazione", "Animation") };
+        let title = if self.spin_mode { tr!("Globo che ruota", "Turning globe") } else { tr!("Animazione", "Animation") };
         crate::widgets::window(ctx, &title).open(&mut open).default_size([780.0, 600.0]).min_size([640.0, 440.0]).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -516,7 +537,7 @@ impl AnimationEditor {
     }
 
     fn side(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.spin.is_some() {
+        if self.spin_mode {
             self.spin_side(ui);
         } else {
             self.shots_side(ui);
@@ -530,10 +551,10 @@ impl AnimationEditor {
         if ParamSlider::new(&tr!("Dimensione", "Size"), &mut size, 200.0..=1200.0, 600.0).decimals(0).suffix(" px").help(&tr!("Lato maggiore: non supera quello delle immagini originali", "Longest side: it never exceeds the original images'")).show(ui) {
             self.size = size.round() as usize;
         }
-        let back = if self.spin.is_some() { tr!("Dopo l'ultimo fotogramma torna indietro invece di ricominciare", "After the last frame it goes back instead of starting again") } else { tr!("Dopo l'ultima ripresa torna indietro invece di ricominciare dalla prima", "After the last shot it goes back instead of starting again from the first") };
+        let back = if self.spin_mode { tr!("Dopo l'ultimo fotogramma torna indietro invece di ricominciare", "After the last frame it goes back instead of starting again") } else { tr!("Dopo l'ultima ripresa torna indietro invece di ricominciare dalla prima", "After the last shot it goes back instead of starting again from the first") };
         toggle_row(ui, &mut self.ping_pong, tr!("Avanti e indietro", "Ping-pong")).on_hover_text(back);
         toggle_row(ui, &mut self.crop, tr!("Ritaglia sul pianeta", "Crop on the planet")).on_hover_text(tr!("Centra il pianeta e taglia il cielo attorno", "Centres the planet and trims the sky around it"));
-        if self.spin.is_none() {
+        if !self.spin_mode {
             toggle_row(ui, &mut self.brightness, tr!("Uniforma la luminosità", "Even out the brightness")).on_hover_text(tr!("Porta il disco di ogni ripresa allo stesso livello", "Brings each shot's disk to the same level"));
         }
         toggle_row(ui, &mut self.label, tr!("Data e ora in sovrimpressione", "Date and time overlay")).on_hover_text(tr!("Scrive l'ora (UT) del fotogramma in basso a sinistra", "Writes the frame's time (UT) at the bottom left"));
@@ -619,6 +640,12 @@ impl AnimationEditor {
 
     fn spin_side(&mut self, ui: &mut egui::Ui) {
         ui.label(caps(&tr!("ROTAZIONE", "ROTATION")));
+        if let Some(text) = &self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(text).size(theme::size::SMALL).color(TEXT_WEAK));
+            });
+        }
         let (full, half, seen) = (tr!("Giro intero", "Full turn"), tr!("Mezzo giro", "Half turn"), tr!("Parte vista", "Seen part"));
         crate::widgets::segmented(ui, &mut self.sweep, &[(Sweep::Covered, None, seen.as_str()), (Sweep::Half, None, half.as_str()), (Sweep::Full, None, full.as_str())]);
         crate::panels::hint(

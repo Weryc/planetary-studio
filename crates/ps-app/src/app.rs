@@ -3259,6 +3259,7 @@ impl eframe::App for PlanetaryStudio {
         match self.derotation_editor.show(ctx) {
             Some(DerotationOutcome::Create(job)) => self.create_derotation(ctx, *job),
             Some(DerotationOutcome::Channels(job)) => self.create_mono_rgb(ctx, *job),
+            Some(DerotationOutcome::Spin(make)) => self.animation_editor.start_spin(ctx, make),
             None => {}
         }
         match self.mono_rgb_editor.show(ctx) {
