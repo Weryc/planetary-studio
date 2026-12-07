@@ -58,6 +58,9 @@ const ZOOM_STEP: f32 = 1.25;
 const TOGGLE_ROI: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::R);
 const SPLIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::S);
 const CROP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::C);
+/// The settings of the open image, to paste on another (⌘⇧C, ⌘⇧V: ⌘C and ⌘V stay the text's).
+const COPY_SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C);
+const PASTE_SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V);
 
 const STORAGE_PREFS: &str = "preferences";
 /// Saved mosaics.
@@ -81,6 +84,15 @@ enum Event {
     LuminanceLoaded { name: String, plane: Vec<f32> },
     Exported { path: PathBuf, elapsed: Duration },
     Failed(String),
+}
+
+/// Settings taken with «Copia impostazioni», waiting to be pasted.
+struct CopiedSettings {
+    /// Already without what belongs to the image they come from (`develop::copyable`).
+    pipeline: Pipeline,
+    left: ps_core::develop::LeftBehind,
+    /// The file they come from.
+    from: String,
 }
 
 /// The question asked before a series is processed.
@@ -281,6 +293,7 @@ pub struct PlanetaryStudio {
     /// A saved mosaic's frames, being loaded.
     pending_mosaic: Option<Receiver<MosaicFrames>>,
     derotation_editor: DerotationEditor,
+    best_editor: crate::best_ui::BestEditor,
     /// Several images opened together, while the first one's pixels say what they show: the
     /// paths and the body (Jupiter and Saturn are derotated, the rest makes a mosaic).
     /// Several images opened together: what to do with them.
@@ -321,6 +334,8 @@ pub struct PlanetaryStudio {
     /// The series being chosen (files, folder, settings) and the one being processed.
     batch_dialog: Option<BatchDialog>,
     batch: Option<crate::batch::Run>,
+    /// «Copia impostazioni»: what «Incolla impostazioni» and «Applica a…» use.
+    copied: Option<CopiedSettings>,
     /// The saved-configurations window (from the equipment menu) and the name being typed.
     setups_open: bool,
     new_setup_name: String,
@@ -391,6 +406,7 @@ impl PlanetaryStudio {
             levels_pending: false,
             batch_dialog: None,
             batch: None,
+            copied: None,
             setups_open: false,
             new_setup_name: String::new(),
             shortcuts_open: false,
@@ -405,6 +421,7 @@ impl PlanetaryStudio {
             mosaic_editor: MosaicEditor::default(),
             pending_mosaic: None,
             derotation_editor: DerotationEditor::default(),
+            best_editor: Default::default(),
             choose_editor: ChooseEditor::default(),
             animation_editor: AnimationEditor::default(),
             mono_rgb_editor: MonoRgbEditor::default(),
@@ -635,10 +652,21 @@ impl PlanetaryStudio {
             Choice::MonoRgb => self.mono_rgb_editor.start(ctx, paths, body),
             Choice::MonoRgbDerotated => self.derotation_editor.start_channels(ctx, paths, body.filter(|b| crate::derotation_ui::derotates(*b)), None),
             Choice::Animation => self.animation_editor.start(ctx, paths, body),
+            Choice::Best => self.best_editor.start(ctx, paths, body),
         }
     }
 
     /// Several captures of one subject: the window that turns them into a GIF or a video.
+    /// «Qual è lo stack migliore?»: pick the stacks, then the window that ranks them.
+    fn new_best_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Stack da confrontare (anche tutti quelli di una cartella)")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
+            && !paths.is_empty()
+        {
+            self.remember_open_dir(&paths);
+            self.best_editor.start(ctx, paths, None);
+        }
+    }
+
     fn new_animation_dialog(&mut self, ctx: &egui::Context) {
         if let Some(paths) = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tr!("Riprese per l'animazione", "Shots for the animation")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files()
             && !paths.is_empty()
@@ -865,11 +893,38 @@ impl PlanetaryStudio {
 
     /// "Elabora una serie…": choose the files, then what to do with them.
     fn batch_pick(&mut self) {
-        let picked = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(tl("Immagini da elaborare")).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files();
+        let mode = if self.document.is_some() { crate::batch::Mode::Current } else { crate::batch::Mode::Preprocessed };
+        self.batch_pick_with(tl("Immagini da elaborare"), mode);
+    }
+
+    /// «Applica a…»: the same series, with the copied settings (else those of the open image).
+    fn apply_to_pick(&mut self) {
+        let mode = if self.copied.is_some() { crate::batch::Mode::Copied } else { crate::batch::Mode::Current };
+        self.batch_pick_with(tl("Immagini a cui applicare le impostazioni"), mode);
+    }
+
+    fn batch_pick_with(&mut self, title: &str, mode: crate::batch::Mode) {
+        let picked = self.in_last_dir(crate::dialog::FileDialog::new()).set_title(title).add_filter(tl("Immagini"), ps_io::READ_EXTENSIONS).pick_files();
         let Some(files) = picked.filter(|f| !f.is_empty()) else { return };
         self.remember_open_dir(&files);
         let dir = files[0].parent().map(|p| p.join("elaborate"));
-        self.batch_dialog = Some(BatchDialog { files, dir, mode: if self.document.is_some() { crate::batch::Mode::Current } else { crate::batch::Mode::Preprocessed } });
+        self.batch_dialog = Some(BatchDialog { files, dir, mode });
+    }
+
+    /// «Copia impostazioni»: the open image's settings, without what belongs to its pixels.
+    fn copy_settings(&mut self) {
+        let Some(doc) = &self.document else { return };
+        let (pipeline, left) = ps_core::develop::copyable(&self.pipeline);
+        let from = file_name(&doc.path);
+        self.status = copied_message(&from, &left);
+        self.copied = Some(CopiedSettings { pipeline, left, from });
+    }
+
+    /// «Incolla impostazioni»: the copied settings on the open image (one step to undo).
+    fn paste_settings(&mut self, ctx: &egui::Context) {
+        let (Some(doc), Some(copied)) = (&self.document, &self.copied) else { return };
+        self.pipeline = ps_core::develop::pasted(&copied.pipeline, &doc.analysis);
+        self.status = tr!("impostazioni di {} incollate ({} per annullare)", "settings of {} pasted ({} to undo)", copied.from, ctx.format_shortcut(&UNDO));
     }
 
     /// The series window: what to do, where to save; then the progress.
@@ -884,8 +939,11 @@ impl PlanetaryStudio {
                 ui.label(caps(tl("IMPOSTAZIONI")));
                 ui.radio_value(&mut d.mode, crate::batch::Mode::Preprocessed, tl("Preelaborate (nitidezza, rumore, colore, livelli, calcolate per ognuna)"));
                 ui.add_enabled_ui(has_doc, |ui| {
-                    ui.radio_value(&mut d.mode, crate::batch::Mode::Current, tl("Quelle dell'immagine aperta (senza maschere e pennellate)"));
+                    ui.radio_value(&mut d.mode, crate::batch::Mode::Current, tl("Quelle dell'immagine aperta (senza maschere disegnate e pennellate)"));
                 });
+                if let Some(c) = &self.copied {
+                    ui.radio_value(&mut d.mode, crate::batch::Mode::Copied, tr!("Quelle copiate da {}", "Those copied from {}", c.from));
+                }
                 ui.add_space(theme::space::S);
                 ui.label(caps(tl("CARTELLA DI DESTINAZIONE")));
                 ui.horizontal(|ui| {
@@ -924,7 +982,10 @@ impl PlanetaryStudio {
                 strength: self.prefs.auto_strength,
                 scales: self.prefs.wavelet_scales,
                 setup: self.prefs.favorite_setup_value(),
-                current: self.pipeline.clone(),
+                current: match (d.mode, &self.copied) {
+                    (crate::batch::Mode::Copied, Some(c)) => c.pipeline.clone(),
+                    _ => ps_core::develop::copyable(&self.pipeline).0,
+                },
             };
             let _ = std::fs::create_dir_all(&job.dir);
             self.batch = Some(crate::batch::Run::start(ctx, job));
@@ -2049,6 +2110,12 @@ impl PlanetaryStudio {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&COPY_SETTINGS)) {
+            self.copy_settings();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&PASTE_SETTINGS)) {
+            self.paste_settings(ctx);
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&REDO) || i.consume_shortcut(&REDO_ALT)) {
             self.history.redo(&mut self.pipeline);
         }
@@ -2474,6 +2541,7 @@ impl PlanetaryStudio {
             (f(&QUICK_EXPORT), tl("Esporta accanto all'originale")),
             (format!("1 … {}", AREA_KEYS.len()), tl("Schede del pannello")),
             (pair(&UNDO, redo_shortcut()), tl("Annulla / ripeti")),
+            (pair(&COPY_SETTINGS, &PASTE_SETTINGS), tl("Copia / incolla le impostazioni")),
             (f(&SETTINGS), tl("Impostazioni")),
             (tl("Spazio (tieni)").to_string(), tl("Mostra l'originale")),
             (f(&SPLIT), tl("Vista divisa prima/dopo")),
@@ -2608,6 +2676,9 @@ impl PlanetaryStudio {
                 if ui.add_enabled(self.batch.is_none(), egui::Button::new((ICON_PHOTO_LIBRARY.rich_text(), tl("Elabora una serie…")))).on_hover_text(tl("Più immagini con le stesse impostazioni, salvate in una cartella")).clicked() {
                     self.batch_pick();
                 }
+                if ui.add_enabled(io_free, egui::Button::new((ICON_LEADERBOARD.rich_text(), tl("Qual è lo stack migliore?…")))).on_hover_text(tl("Più stack della stessa sera ordinati per nitidezza: apri il migliore")).clicked() {
+                    self.new_best_dialog(ctx);
+                }
                 ui.separator();
                 if ui.add_enabled(io_free, egui::Button::new((ICON_GRID_VIEW.rich_text(), tl("Nuovo mosaico…")))).on_hover_text(tl("Unisci più immagini sovrapposte dello stesso soggetto (Luna, Sole…) in una sola")).clicked() {
                     self.new_mosaic_dialog(ctx);
@@ -2648,6 +2719,20 @@ impl PlanetaryStudio {
                 }
                 ui.separator();
                 let has_doc = self.document.is_some();
+                let copy = egui::Button::new((ICON_CONTENT_COPY.rich_text(), tl("Copia impostazioni"))).shortcut_text(ctx.format_shortcut(&COPY_SETTINGS));
+                if ui.add_enabled(has_doc, copy).on_hover_text(tl(COPY_HELP)).clicked() {
+                    self.copy_settings();
+                }
+                let paste_tip = self.copied.as_ref().map_or_else(|| tl("Prima copia le impostazioni di un'altra immagine").to_string(), |c| copied_message(&c.from, &c.left));
+                let paste = egui::Button::new((ICON_CONTENT_PASTE.rich_text(), tl("Incolla impostazioni"))).shortcut_text(ctx.format_shortcut(&PASTE_SETTINGS));
+                if ui.add_enabled(has_doc && self.copied.is_some(), paste).on_hover_text(paste_tip).on_disabled_hover_text(tl("Prima copia le impostazioni di un'altra immagine")).clicked() {
+                    self.paste_settings(ctx);
+                }
+                let apply = egui::Button::new((ICON_PHOTO_LIBRARY.rich_text(), tl("Applica a…")));
+                if ui.add_enabled(self.batch.is_none() && (has_doc || self.copied.is_some()), apply).on_hover_text(tl("Scegli altre immagini: vengono elaborate con queste impostazioni e salvate in una cartella")).clicked() {
+                    self.apply_to_pick();
+                }
+                ui.separator();
                 if ui.add_enabled(has_doc && !self.cropping, egui::Button::new((ICON_CROP.rich_text(), tl("Ritaglia"))).shortcut_text(ctx.format_shortcut(&CROP))).clicked() {
                     self.start_crop();
                 }
@@ -3100,6 +3185,7 @@ impl PlanetaryStudio {
                     (Choice::MonoRgb, ICON_PALETTE, tl("Mono → RGB"), tl("Unisce le immagini monocromatiche R, G, B (e L) in una a colori, allineandole")),
                     (Choice::MonoRgbDerotated, ICON_PALETTE, tl("Mono → RGB derotato"), tl("Come Mono → RGB, ma ogni canale è portato allo stesso istante con la rotazione del pianeta (Giove, Saturno)")),
                     (Choice::Animation, ICON_MOVIE, tl("Animazione"), tl("Una GIF o un video fluido dalle riprese, allineate e interpolate fra l'una e l'altra")),
+                    (Choice::Best, ICON_LEADERBOARD, tl("Stack migliore"), tl("Ordina gli stack della stessa sera per nitidezza e apre il migliore")),
                 ];
                 let gap = 10.0;
                 let card_w = (width - gap) / 2.0;
@@ -3195,6 +3281,7 @@ impl PlanetaryStudio {
             Some(Choice::MonoRgb) => self.new_mono_rgb_dialog(ctx, false),
             Some(Choice::MonoRgbDerotated) => self.new_mono_rgb_dialog(ctx, true),
             Some(Choice::Animation) => self.new_animation_dialog(ctx),
+            Some(Choice::Best) => self.new_best_dialog(ctx),
             None => {}
         }
         if let Some(path) = picked {
@@ -3267,6 +3354,9 @@ impl eframe::App for PlanetaryStudio {
             None => {}
         }
         self.animation_editor.show(ctx);
+        if let Some(path) = self.best_editor.show(ctx) {
+            self.load(ctx, path);
+        }
         if let Some(c) = self.choose_editor.show(ctx) {
             self.do_choice(ctx, c.choice, c.paths, c.body);
         }
@@ -3588,6 +3678,23 @@ fn log_render(out: &crate::worker::Output) {
     }
 }
 
+/// What «Copia impostazioni» takes, in the tooltip.
+const COPY_HELP: &str = "Copia i moduli con le loro regolazioni e le maschere automatiche (soggetto, sfondo, anelli, lune), da incollare su un'altra immagine. Non copia il ritaglio, la rotazione, le maschere disegnate e le pennellate; lo spostamento dei canali si rimisura sull'altra immagine.";
+
+/// What was copied and what stayed behind, in words.
+fn copied_message(from: &str, left: &ps_core::develop::LeftBehind) -> String {
+    let mut out = tr!("impostazioni di {from} copiate: moduli e maschere automatiche", "settings of {from} copied: modules and automatic masks");
+    let mut stays = vec![tl("ritaglio e rotazione").to_string()];
+    if left.drawn_masks > 0 {
+        stays.push(tr!("{} maschere disegnate", "{} drawn masks", left.drawn_masks));
+    }
+    if left.strokes > 0 {
+        stays.push(tr!("{} pennellate", "{} brush strokes", left.strokes));
+    }
+    out.push_str(&tr!(" (restano qui: {})", " (staying here: {})", stays.join(", ")));
+    out
+}
+
 #[cfg(test)]
 mod open_tests {
     use super::*;
@@ -3601,6 +3708,18 @@ mod open_tests {
             let why = not_openable(Path::new(file)).unwrap_or_default();
             assert!(why.contains(word), "{file}: {why}");
         }
+    }
+
+    #[test]
+    fn copying_settings_says_what_stays_behind() {
+        let left = ps_core::develop::LeftBehind { drawn_masks: 2, strokes: 0 };
+        let it = ps_core::i18n::with_lang(ps_core::i18n::Lang::It, || copied_message("giove.tif", &left));
+        assert!(it.contains("giove.tif") && it.contains("ritaglio e rotazione") && it.contains("2 maschere disegnate") && !it.contains("pennellate"), "{it}");
+        let en = ps_core::i18n::with_lang(ps_core::i18n::Lang::En, || copied_message("giove.tif", &left));
+        assert!(en.contains("crop and rotation") && en.contains("2 drawn masks"), "{en}");
+        // ⌘⇧C and ⌘⇧V, apart from the plain C of the crop and the text's ⌘C/⌘V.
+        assert_ne!(COPY_SETTINGS, CROP);
+        assert_eq!((COPY_SETTINGS.logical_key, PASTE_SETTINGS.logical_key), (Key::C, Key::V));
     }
 
     #[test]

@@ -98,6 +98,8 @@ Apri insieme più pannelli sovrapposti: vengono allineati, portati alla stessa l
 - **Animazione**: GIF e MP4 fluidi da poche riprese, con interpolazione fra i fotogrammi.
 - **Mosaici** di Luna e Sole.
 - **Elabora una serie**: un'intera cartella in secondo piano, con avanzamento e pulsante Interrompi.
+- **Qual è lo stack migliore?**: più stack della stessa sera ordinati per nitidezza (dettaglio fine sopra il rumore, a parità di luminosità; per Giove, Saturno e Marte la stessa misura della derotazione), con punteggio da 0 a 1, miniatura e ora. Un clic apre quello scelto. Gli stack con il pianeta a un'altra grandezza restano fuori dal confronto.
+- **Copia e incolla le impostazioni** (⌘⇧C / ⌘⇧V, menu Modifica): passano i moduli con le loro regolazioni e le maschere automatiche; restano sull'immagine di partenza ritaglio, rotazione, maschere disegnate e pennellate, e lo spostamento dei canali si rimisura. **Applica a…** elabora con queste impostazioni altri file e li salva in una cartella.
 
 **Conosce il cielo**
 - **Riconoscimento del soggetto** dal nome del file, dal log di ripresa o dai pixel. Se sbaglia, si sceglie quello giusto e le impostazioni lo seguono.
