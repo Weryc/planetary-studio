@@ -76,7 +76,7 @@ La Luna ha reti proprie per la nitidezza e per il rumore: bordi e raggi diventan
 
 ![Due pannelli lunari allineati e fusi in un mosaico](docs/screenshots/lunar-mosaic-it.png)
 
-Apri insieme più pannelli sovrapposti: vengono allineati, portati alla stessa luminosità e fusi lungo le giunzioni, preferendo il pannello più nitido dove si sovrappongono.
+Apri insieme più pannelli sovrapposti: vengono allineati (anche con una piccola rotazione o differenza di scala), portati alla stessa luminosità (esposizione, vignettatura, velo del cielo) e fusi lungo le giunzioni, preferendo il pannello più nitido dove si sovrappongono. La finestra guida in tre passi e dice perché un pannello non si aggancia.
 
 ## Tutte le funzioni
 

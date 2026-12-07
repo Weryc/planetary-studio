@@ -76,7 +76,7 @@ The Moon has its own networks for sharpening and for noise: edges and rays becom
 
 ![Two lunar panels aligned and blended into a mosaic](docs/screenshots/lunar-mosaic.png)
 
-Open several overlapping panels together: they are aligned, brought to the same brightness and blended along the seams, preferring the sharper panel where they overlap.
+Open several overlapping panels together: they are aligned (a small rotation or scale difference included), brought to the same brightness (exposure, vignetting, sky veil) and blended along the seams, preferring the sharper panel where they overlap. The window guides you in three steps and tells you why a panel does not join.
 
 ## All the features
 
