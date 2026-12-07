@@ -285,7 +285,6 @@ pub static EN: &[(&str, &str)] = &[
     ("Gibbosa calante", "Waning gibbous"),
     ("Gibbosa crescente", "Waxing gibbous"),
     ("Giove", "Jupiter"),
-    ("Giove, 5 luglio 2019", "Jupiter, 5 July 2019"),
     ("Giove, Marte, Venere…", "Jupiter, Mars, Venus…"),
     ("Già nell'elenco", "Already in the list"),
     ("Globo di Saturno", "Saturn's globe"),
