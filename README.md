@@ -130,11 +130,11 @@ Get the latest version from the **[Releases page](../../releases/latest)**:
 
 | System | File | Notes |
 |---|---|---|
-| macOS, Apple Silicon (M1 and later) | `PlanetaryStudio-1.1.0-macos-apple-silicon.dmg` | Open the DMG and drag *Planetary Studio* to *Applications*. |
-| macOS, Intel | `PlanetaryStudio-1.1.0-macos-intel.dmg` | Same. |
-| macOS, both in one | `PlanetaryStudio-1.1.0-macos-universal.dmg` | Runs natively on either; about twice the size. |
-| Windows 10/11 (64-bit) | `PlanetaryStudio-1.1.0-windows-x64.zip` | Portable: unzip and run, no installation. |
-| Linux (x86_64) | `PlanetaryStudio-1.1.0-linux-x86_64.AppImage` | `chmod +x` it and run it. A `.tar.gz` with the bare binary is there too. Needs a Vulkan-capable graphics driver (Mesa is fine). |
+| macOS, Apple Silicon (M1 and later) | `PlanetaryStudio-1.1.1-macos-apple-silicon.dmg` | Open the DMG and drag *Planetary Studio* to *Applications*. |
+| macOS, Intel | `PlanetaryStudio-1.1.1-macos-intel.dmg` | Same. |
+| macOS, both in one | `PlanetaryStudio-1.1.1-macos-universal.dmg` | Runs natively on either; about twice the size. |
+| Windows 10/11 (64-bit) | `PlanetaryStudio-1.1.1-windows-x64.zip` | Portable: unzip and run, no installation. |
+| Linux (x86_64) | `PlanetaryStudio-1.1.1-linux-x86_64.AppImage` | `chmod +x` it and run it. A `.tar.gz` with the bare binary is there too. Needs a Vulkan-capable graphics driver (Mesa is fine). |
 
 **First launch.** The app is not signed with a paid Apple or Microsoft certificate, so the system warns you the first time:
 
