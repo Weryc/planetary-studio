@@ -5,6 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ps-core = { version = "1.1.1", path = "../ps-core" }
-ps-io = { version = "1.1.1", path = "../ps-io" }
+ps-core = { version = "1.1.2", path = "../ps-core" }
+ps-io = { version = "1.1.2", path = "../ps-io" }
 serde_json = "1.0.154"

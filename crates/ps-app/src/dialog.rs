@@ -6,9 +6,14 @@
 //! secondo evento dentro il primo e va in panico dentro una callback Objective-C: l'app abortisce
 //! (rapporto di crash con `panic_cannot_unwind` in `app_will_terminate`).
 //!
-//! Qui ogni dialogo gira con un delegato provvisorio che rifiuta la chiusura, chiude il dialogo
-//! come annullato e la segna; al frame successivo l'app si chiude normalmente
-//! ([`take_quit_request`]), salvando le preferenze come sempre.
+//! Qui, finché un dialogo è aperto, `terminate:` di NSApplication (Cmd+Q, menu, Dock, spegnimento)
+//! è sostituito: chiude il dialogo come annullato e segna la richiesta; al frame successivo l'app
+//! si chiude normalmente ([`take_quit_request`]), salvando le preferenze come sempre.
+//!
+//! Il delegato dell'app resta quello di winit: un delegato provvisorio al suo posto (come nelle
+//! versioni fino alla 1.1.1) faceva andare winit in panico a ogni evento che arrivava all'app
+//! durante il dialogo (`ApplicationDelegate::get` in `sendEvent:`, «tried to get a delegate that
+//! was not the one Winit has registered»): un clic sulla finestra dietro il dialogo chiudeva l'app.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,55 +66,53 @@ fn guarded<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
 
 #[cfg(target_os = "macos")]
 fn guarded<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
-    use objc2::MainThreadMarker;
-    use objc2::runtime::ProtocolObject;
-    use objc2_app_kit::NSApplication;
-
-    let Some(mtm) = MainThreadMarker::new() else {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
         return run();
     };
-    let app = NSApplication::sharedApplication(mtm);
-    // NSApp holds its delegate weakly: keep winit's alive while ours stands in.
-    let original = app.delegate();
-    let stand_in = mac::QuitGuard::new(mtm);
-    app.setDelegate(Some(ProtocolObject::from_ref(&*stand_in)));
+    let guard = mac::QuitGuard::install(mtm);
     let result = run();
-    app.setDelegate(original.as_deref());
+    drop(guard);
     if QUIT_REQUESTED.load(Ordering::SeqCst) { None } else { result }
 }
 
 #[cfg(target_os = "macos")]
 mod mac {
     use super::QUIT_REQUESTED;
-    use objc2::rc::Retained;
-    use objc2::runtime::{NSObject, NSObjectProtocol};
-    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-    use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
+    use objc2::runtime::{AnyObject, Imp, Method, Sel};
+    use objc2::{MainThreadMarker, sel};
+    use objc2_app_kit::NSApplication;
     use std::sync::atomic::Ordering;
 
-    define_class!(
-        // SAFETY: NSObject has no subclassing requirements; the class adds no ivars and no Drop.
-        #[unsafe(super(NSObject))]
-        #[thread_kind = MainThreadOnly]
-        #[name = "PSDialogQuitGuard"]
-        pub struct QuitGuard;
+    type Terminate = extern "C-unwind" fn(&NSApplication, Sel, *mut AnyObject);
 
-        unsafe impl NSObjectProtocol for QuitGuard {}
+    /// In place of `terminate:` while a dialog runs: close the dialog as cancelled, quit after.
+    extern "C-unwind" fn terminate(app: &NSApplication, _sel: Sel, _sender: *mut AnyObject) {
+        QUIT_REQUESTED.store(true, Ordering::SeqCst);
+        app.abortModal();
+    }
 
-        unsafe impl NSApplicationDelegate for QuitGuard {
-            /// Quitting while a dialog runs: close the dialog as cancelled and quit afterwards.
-            #[unsafe(method(applicationShouldTerminate:))]
-            fn should_terminate(&self, sender: &NSApplication) -> NSApplicationTerminateReply {
-                QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                sender.abortModal();
-                NSApplicationTerminateReply::TerminateCancel
-            }
-        }
-    );
+    /// `terminate:` replaced until dropped (then the original is back).
+    pub struct QuitGuard {
+        method: &'static Method,
+        original: Imp,
+    }
 
     impl QuitGuard {
-        pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-            unsafe { msg_send![Self::alloc(mtm), init] }
+        pub fn install(mtm: MainThreadMarker) -> Option<QuitGuard> {
+            let app = NSApplication::sharedApplication(mtm);
+            let method: &'static Method = app.class().instance_method(sel!(terminate:))?;
+            // SAFETY: same signature as `terminate:` (void, one object argument), main thread
+            // only, and no unwinding out of it (it cannot panic).
+            let ours = unsafe { std::mem::transmute::<Terminate, Imp>(terminate) };
+            let original = unsafe { method.set_implementation(ours) };
+            Some(QuitGuard { method, original })
+        }
+    }
+
+    impl Drop for QuitGuard {
+        fn drop(&mut self) {
+            // SAFETY: the implementation that was there before.
+            unsafe { self.method.set_implementation(self.original) };
         }
     }
 }

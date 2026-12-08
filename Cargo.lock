@@ -1960,7 +1960,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "ps-app"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "eframe",
  "egui_material_icons",
@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "ps-cli"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "ps-core",
  "ps-io",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "ps-core"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "bytemuck",
  "pollster 0.4.0",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "ps-io"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "image",
  "ps-core",
