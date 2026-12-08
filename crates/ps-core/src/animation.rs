@@ -506,7 +506,7 @@ impl Plan {
                 }
                 solution.frames[m.order[a]].weight = 1.0 - s;
                 solution.frames[m.order[b]].weight += s;
-                let look = Look { clip: None, anchored: false, light: self.even_out.then_some(&g.light), even_out: self.even_out };
+                let look = Look { clip: None, anchored: false, light: self.even_out.then_some(&g.light), even_out: self.even_out, satellites: None };
                 auto::render_view(&captures, &g.prepared, &solution, &self.view, &look).unwrap_or_else(|| blank(self.size()))
             }
             Kind::Registered(_) if self.motion.mode == Interpolation::Flow => blend_flow(&self.aligned[a], &self.aligned[b], &self.flows[a], s),

@@ -49,12 +49,16 @@ pub fn derotate_channels(captures: &[Capture], settings: &Settings, grid: usize)
     }
     let base = captures[grid].image;
     let (w, h) = (base.width(), base.height());
-    let planes = (0..captures.len()).into_par_iter().map(|i| render_channel(captures, &prepared, &solution, i)).collect();
+    // The satellites move on their orbits, not with the planet: each channel shows them where
+    // they are at the instant, not where they were at its own time.
+    let satellites = satellites::track(captures, &prepared, &solution);
+    let planes = (0..captures.len()).into_par_iter().map(|i| render_channel(captures, &prepared, &solution, &satellites, i)).collect();
     Ok(Channels { width: w, height: h, planes, solution })
 }
 
-/// Il canale `index` all'istante della soluzione, sulla griglia di `solution.grid`.
-pub fn render_channel(captures: &[Capture], prepared: &[Prepared], solution: &Solution, index: usize) -> Vec<f32> {
+/// Il canale `index` all'istante della soluzione, sulla griglia di `solution.grid`, con i
+/// `satellites` al loro posto a quell'istante.
+pub fn render_channel(captures: &[Capture], prepared: &[Prepared], solution: &Solution, satellites: &Satellites, index: usize) -> Vec<f32> {
     let grid = solution.grid;
     let base = captures[grid].image;
     let (w, h) = (base.width(), base.height());
@@ -102,10 +106,11 @@ pub fn render_channel(captures: &[Capture], prepared: &[Prepared], solution: &So
                 };
                 globe_value = Some(detail * own.shading.at(0, mu_ref, u, v));
             }
-            // Off the globe (and on Saturn's rings): the channel's own image, aligned.
+            // Off the globe (and on Saturn's rings): the channel's own image, aligned, with the
+            // satellites moved to the instant.
             let rigid = if on_globe < 1.0 || globe_value.is_none() {
                 let (px, py) = fit.globe.to_pixel(u, v);
-                catmull_rom(plane, img.width(), img.height(), px, py)
+                satellites.read(index, 0, u, v, fit, img, catmull_rom(plane, img.width(), img.height(), px, py))
             } else {
                 0.0
             };

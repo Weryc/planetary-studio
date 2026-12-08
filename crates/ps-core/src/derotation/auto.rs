@@ -22,7 +22,8 @@
 //!    rotazione (Giove: la zona equatoriale con il Sistema I), e i valori si mediano pesati per
 //!    nitidezza della ripresa e angolo di vista (vicino al bordo conta chi lo vede di fronte).
 //!    Fuori dal globo e sugli anelli di Saturno davanti al globo le riprese sono solo
-//!    allineate; le lune si muovono: restano quelle della ripresa più vicina all'istante.
+//!    allineate. I satelliti si muovono sulla loro orbita, non con il pianeta: vengono seguiti
+//!    a parte e messi dove sono all'istante, da tutte le riprese ([`satellites`]).
 //!
 //! [`planet_map`] dà la mappa cilindrica del pianeta dalle stesse riprese (per un globo che ruota).
 
@@ -35,7 +36,9 @@ use rayon::prelude::*;
 use std::f64::consts::PI;
 
 mod channels;
+mod satellites;
 pub use channels::{Channels, derotate_channels, render_channel};
+pub use satellites::{Satellite, Satellites, track as track_satellites};
 
 /// Una ripresa da sommare.
 #[derive(Clone, Copy, Debug)]
@@ -1173,13 +1176,16 @@ pub struct Look<'a> {
     pub light: Option<&'a Shading>,
     /// Fuori dal globo ogni ripresa portata al livello di quella luce (luminosità uniforme).
     pub even_out: bool,
+    /// I satelliti seguiti nelle riprese: messi tutti dove sono all'istante.
+    pub satellites: Option<&'a Satellites>,
 }
 
 /// La somma derotata, sulla griglia della ripresa `solution.grid` (a `scale` per un'anteprima).
 /// `clip`: sigma-clipping sul globo (da 3 riprese).
 pub fn render(captures: &[Capture], prepared: &[Prepared], solution: &Solution, scale: f32, clip: Option<f32>) -> Option<Image> {
     let view = View::of_grid(captures, solution, scale)?;
-    render_view(captures, prepared, solution, &view, &Look { clip, anchored: true, ..Default::default() })
+    let satellites = satellites::track(captures, prepared, solution);
+    render_view(captures, prepared, solution, &view, &Look { clip, anchored: true, satellites: Some(&satellites), ..Default::default() })
 }
 
 /// Le riprese all'istante della soluzione (ogni ripresa con il suo `turn_deg` e il suo peso),
@@ -1236,20 +1242,22 @@ pub fn render_view(captures: &[Capture], prepared: &[Prepared], solution: &Solut
             // moves stay as in the grid frame.
             let mut rigid = [0.0f32; 3];
             if on_globe < 1.0 || !have_globe {
-                let anchor: Option<Vec<f32>> = look.anchored.then(|| {
-                    let (px, py) = solution.frames[grid].globe.to_pixel(u, v);
-                    let img = captures[grid].image;
-                    (0..nc).map(|c| catmull_rom(&img.channels()[c], img.width(), img.height(), px, py) * gains[grid][c.min(2)]).collect()
-                });
+                // A frame's sky, aligned on the planet, with the satellites where they are at
+                // the instant.
+                let sky = |k: usize, c: usize| {
+                    let (fit, img) = (&solution.frames[k], captures[k].image);
+                    let (px, py) = fit.globe.to_pixel(u, v);
+                    let plain = catmull_rom(&img.channels()[c.min(img.channels().len() - 1)], img.width(), img.height(), px, py);
+                    look.satellites.map_or(plain, |s| s.read(k, c, u, v, fit, img, plain)) * gains[k][c.min(2)]
+                };
+                let anchor: Option<Vec<f32>> = look.anchored.then(|| (0..nc).map(|c| sky(grid, c)).collect());
                 for c in 0..nc {
                     let (mut sw, mut sv) = (0.0f32, 0.0f32);
-                    for (k, ((cap, prep), fit)) in captures.iter().zip(prepared).zip(&solution.frames).enumerate() {
+                    for (k, (prep, fit)) in prepared.iter().zip(&solution.frames).enumerate() {
                         if fit.weight <= 0.0 {
                             continue;
                         }
-                        let (px, py) = fit.globe.to_pixel(u, v);
-                        let img = cap.image;
-                        let val = catmull_rom(&img.channels()[c.min(img.channels().len() - 1)], img.width(), img.height(), px, py) * gains[k][c.min(2)];
+                        let val = sky(k, c);
                         // Values far from the grid frame's (a moon that moved) count less and
                         // less: a smooth weight, so no contour lines where a hard cut would
                         // switch between frames.
