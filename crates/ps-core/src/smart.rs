@@ -64,6 +64,10 @@ pub struct SmartParams {
     /// original around it, so no glow of amplified sky noise is left beside the edges (Saturn's
     /// rings and limb).
     pub sky_ceiling: bool,
+    /// Planets without rings (Jupiter): past the limb the glow around the disk is darkened as
+    /// much as the sharpened edge beside it, fading outwards, so a strong boost with little edge
+    /// protection leaves no dark ring between the disk and that glow.
+    pub trim_limb_glow: bool,
     /// The shape picked for this image by the learned model ([`crate::learned`]), used by
     /// [`SmartCurve::Learned`]: (frequency over the cut-off, log-gain over the peak's).
     pub learned: Vec<(f32, f32)>,
@@ -163,6 +167,7 @@ impl Default for SmartParams {
             protect_highlights: true,
             sky_floor: 0.0,
             sky_ceiling: false,
+            trim_limb_glow: false,
             learned: Vec::new(),
             learned_strength: 0.0,
             learned_nights: Vec::new(),
@@ -554,7 +559,7 @@ pub fn prepare_with(img: &Image, before: Option<&Image>, p: &SmartParams, refere
         _ => crate::saturn::zones(before.unwrap_or(img)).map(|z| (prep(&r, None), z.planet, z.globe)),
     });
     let floor = before.filter(|b| p.sky_floor > 0.0 && b.width() == w && b.height() == h && b.channels().len() == img.channels().len()).cloned();
-    let sky_top = (p.sky_floor > 0.0).then(|| reference.and_then(|r| r.sky_top).or_else(|| bright_level(floor.as_ref().unwrap_or(img)))).flatten();
+    let sky_top = (p.sky_floor > 0.0 || p.trim_limb_glow).then(|| reference.and_then(|r| r.sky_top).or_else(|| bright_level(floor.as_ref().unwrap_or(img)))).flatten();
     Prepared { planes: prep(p, reference), rings, floor, sky_top }
 }
 
@@ -640,6 +645,9 @@ pub fn apply(prepared: &Prepared, img: &Image, p: &SmartParams, subject: Option<
         smooth_added_colour(&planes, &mut processed, w, h, &limb);
     }
     let mut out = merge_planes(img, p.color, &planes, processed);
+    if p.trim_limb_glow {
+        trim_limb_glow(&mut out, img, prepared.sky_top);
+    }
     if p.sky_floor > 0.0 {
         let original = prepared.floor.as_ref().filter(|f| f.width() == w && f.height() == h && f.channels().len() == img.channels().len());
         hold_sky(&mut out, original.unwrap_or(img), p.sky_floor, p.sky_ceiling, prepared.sky_top);
@@ -691,6 +699,112 @@ fn hold_sky(out: &mut Image, img: &Image, share: f32, ceiling: bool, top: Option
             }
         });
     });
+}
+
+/// The disk: brighter than this share of the bright level.
+const GLOW_DISK_SHARE: f32 = 0.25;
+/// How far past the limb the glow is trimmed (px).
+const GLOW_REACH: f32 = 24.0;
+/// Per pixel outwards, the share of the limb's darkening kept on the glow.
+const GLOW_DECAY: f32 = 0.92;
+
+/// Past the limb, a sharpened edge drops steeply while the soft glow around the disk (the
+/// seeing's blur) is left as it was: a dark line opens between the disk and a grey band.
+/// Walking outwards from the limb, the glow is darkened in the same proportion as the pixels
+/// just inside it, fading by [`GLOW_DECAY`] per pixel, so the edge falls smoothly to the sky.
+/// Where the original brightens outwards (a moon) the trim starts over. `top`: the bright
+/// level (the whole image's, for a zoomed region), else measured on `img`.
+fn trim_limb_glow(out: &mut Image, img: &Image, top: Option<f32>) {
+    let (w, h) = (img.width(), img.height());
+    let Some(top) = top.or_else(|| bright_level(img)) else { return };
+    if top <= 0.0 || w < 3 || h < 3 {
+        return;
+    }
+    let mean = |im: &Image| -> Vec<f32> {
+        let n = im.channels().len().max(1) as f32;
+        (0..w * h).map(|i| im.channels().iter().map(|c| c[i]).sum::<f32>() / n).collect()
+    };
+    // The original smoothed (its glow), the result as it is: the dark line is only 1–2 px wide.
+    let s0 = crate::mask::gaussian_approx(&mean(img), w, h, 1.0);
+    let s1 = mean(out);
+    // Distance from the disk (chamfer, capped).
+    let cap = GLOW_REACH + 2.0;
+    let mut dist: Vec<f32> = s0.iter().map(|&v| if v > GLOW_DISK_SHARE * top { 0.0 } else { cap }).collect();
+    if dist.iter().filter(|&&d| d == 0.0).count() < 50 {
+        return;
+    }
+    const D: f32 = std::f32::consts::SQRT_2;
+    let fwd = [(-1isize, 0isize, 1.0f32), (-1, -1, D), (0, -1, 1.0), (1, -1, D)];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            for &(dx, dy, c) in &fwd {
+                let (nx, ny) = (x as isize + dx, y as isize + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < w {
+                    dist[i] = dist[i].min(dist[ny as usize * w + nx as usize] + c);
+                }
+            }
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            for &(dx, dy, c) in &fwd {
+                let (nx, ny) = (x as isize - dx, y as isize - dy);
+                if nx >= 0 && (nx as usize) < w && (ny as usize) < h {
+                    dist[i] = dist[i].min(dist[ny as usize * w + nx as usize] + c);
+                }
+            }
+        }
+    }
+    // How much the sharpening kept of the original (never above 1).
+    let kept = |i: usize| if s0[i] > 1e-6 { (s1[i] / s0[i]).clamp(0.0, 1.0) } else { 1.0 };
+    let mut ring: Vec<usize> = (0..w * h).filter(|&i| dist[i] > 0.0 && dist[i] <= GLOW_REACH).collect();
+    ring.sort_by(|&a, &b| dist[a].total_cmp(&dist[b]));
+    // The share kept, carried outwards, and the brightness it leads to: never above the mean of
+    // the inner neighbours, so the edge falls to the sky with no grey band left past a dark line.
+    let mut env: Vec<f32> = (0..w * h).map(|i| if dist[i] == 0.0 { kept(i) } else { 1.0 }).collect();
+    let mut level = s1.clone();
+    for &i in &ring {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
+        let (mut share, mut lit, mut inner, mut n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (nx, ny) = (x + dx, y + dy);
+                if (dx, dy) == (0, 0) || nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if dist[j] < dist[i] - 0.5 {
+                    share += env[j];
+                    lit += level[j];
+                    inner += s0[j];
+                    n += 1.0;
+                }
+            }
+        }
+        if n > 0.0 && s0[i] <= inner / n {
+            env[i] = kept(i).min(1.0 - (1.0 - share / n) * GLOW_DECAY);
+            level[i] = (env[i] * s0[i]).min(lit / n);
+        } else {
+            env[i] = kept(i);
+        }
+    }
+    // The share of each pixel's value to keep, fading to nothing at the reach (no seam there),
+    // smoothed: pixel by pixel it would clip the sky's grain and speckle the dark line.
+    let share: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let d = dist[i];
+            if d == 0.0 || d > GLOW_REACH || s1[i] <= 1e-6 {
+                return 1.0;
+            }
+            let fade = ((GLOW_REACH - d) / 4.0).clamp(0.0, 1.0);
+            1.0 - (1.0 - (level[i] / s1[i]).min(1.0)) * fade
+        })
+        .collect();
+    let smooth = crate::mask::gaussian_approx(&share, w, h, 1.0);
+    let scale: Vec<f32> = smooth.iter().zip(&dist).map(|(&s, &d)| if d == 0.0 { 1.0 } else { s.min(1.0) }).collect();
+    out.channels_mut().par_iter_mut().for_each(|o| o.iter_mut().zip(&scale).for_each(|(v, &s)| *v *= s));
 }
 
 /// The mean of the channels, lightly smoothed.

@@ -350,6 +350,9 @@ pub fn smart_structure(kind: ImageKind, analysis: &Analysis) -> crate::smart::Sm
         },
         // Saturn and Mars: also no glow of amplified sky noise beside the rings and the limb.
         sky_ceiling: sky_hold,
+        // A planet without rings (Mars has its sky held instead): no dark ring between the limb
+        // and the glow around it. Not a full disk: the Sun's prominences sit in that glow.
+        trim_limb_glow: kind == ImageKind::Planet && !sky_hold,
         limb_protection,
         limb_width,
         include_sky,
